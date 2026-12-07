@@ -102,6 +102,7 @@ def cmd_index(args):
                 print("[deja] full reindex requested", file=sys.stderr)
             conn.execute("DELETE FROM chunks")
             conn.execute("DELETE FROM chunks_vec")
+            conn.execute("DELETE FROM chunks_coarse")
             conn.execute("DELETE FROM chunks_fts")
             conn.execute("DELETE FROM indexed_files")
             conn.commit()
@@ -160,6 +161,13 @@ def cmd_stats():
 
     chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     vectors = conn.execute("SELECT COUNT(*) FROM chunks_vec").fetchone()[0]
+    has_coarse = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'chunks_coarse'"
+    ).fetchone()
+    coarse = (
+        conn.execute("SELECT COUNT(*) FROM chunks_coarse").fetchone()[0]
+        if has_coarse else 0
+    )
     fts = conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
     files = conn.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0]
     sessions = conn.execute("SELECT COUNT(DISTINCT session_id) FROM chunks").fetchone()[0]
@@ -193,6 +201,8 @@ def cmd_stats():
         issues.append(f"chunks ({chunks}) != vectors ({vectors})")
     if chunks != fts:
         issues.append(f"chunks ({chunks}) != fts ({fts})")
+    if not stale_schema and chunks != coarse:
+        issues.append(f"chunks ({chunks}) != coarse codes ({coarse})")
 
     orphans = conn.execute(
         "SELECT COUNT(*) FROM chunks_vec WHERE rowid NOT IN (SELECT id FROM chunks)"
@@ -204,6 +214,7 @@ def cmd_stats():
     for kind, count in by_kind:
         print(f"  {kind + ':':10}{count:,}")
     print(f"Vectors:    {vectors:,}")
+    print(f"Coarse:     {coarse:,}")
     print(f"FTS:        {fts:,}")
     # Counts every transcript, delegated threads included — `deja analytics`
     # counts user-facing sessions only, so spell the split out here.

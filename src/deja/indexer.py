@@ -3,7 +3,7 @@ import sys
 from itertools import islice
 from fastembed import TextEmbedding
 from fastembed.text.text_embedding import PoolingType, ModelSource
-from deja.db import serialize_f32, EMBEDDING_DIM, EMBEDDING_MODEL
+from deja.db import coarse_code_sql, serialize_f32, EMBEDDING_DIM, EMBEDDING_MODEL
 from deja.parsers.base import parent_session_id as _parent_session_id
 from deja.parsers.registry import get_parser
 from deja.chunker import make_chunks
@@ -101,6 +101,7 @@ def _delete_file_chunks(conn, session_id: str):
     ).fetchall()
     for (cid,) in chunk_ids:
         conn.execute("DELETE FROM chunks_vec WHERE rowid = ?", (cid,))
+        conn.execute("DELETE FROM chunks_coarse WHERE rowid = ?", (cid,))
         conn.execute("DELETE FROM chunks_fts WHERE rowid = ?", (cid,))
     conn.execute("DELETE FROM chunks WHERE session_id = ?", (session_id,))
     # analytics pre-aggregates reset on full reindex (incremental tolerates drift)
@@ -162,6 +163,7 @@ def _delete_chunks_from(conn, session_id: str, from_index: int):
     ).fetchall()
     for (cid,) in ids:
         conn.execute("DELETE FROM chunks_vec WHERE rowid = ?", (cid,))
+        conn.execute("DELETE FROM chunks_coarse WHERE rowid = ?", (cid,))
         conn.execute("DELETE FROM chunks_fts WHERE rowid = ?", (cid,))
     conn.execute(
         "DELETE FROM chunks WHERE session_id = ? AND message_index >= ?",
@@ -288,6 +290,7 @@ def _upsert_chunk(conn, chunk: dict, embedding):
         # vec0 rejects INSERT OR REPLACE with a UNIQUE error, which the caller
         # swallowed: the row kept its old vector and its old full-text entry.
         conn.execute("DELETE FROM chunks_vec WHERE rowid = ?", (chunk_id,))
+        conn.execute("DELETE FROM chunks_coarse WHERE rowid = ?", (chunk_id,))
         conn.execute("DELETE FROM chunks_fts WHERE rowid = ?", (chunk_id,))
     else:
         cursor = conn.execute(
@@ -303,6 +306,11 @@ def _upsert_chunk(conn, chunk: dict, embedding):
     conn.execute(
         "INSERT INTO chunks_vec (rowid, embedding) VALUES (?, ?)",
         (chunk_id, vec_bytes),
+    )
+    conn.execute(
+        "INSERT INTO chunks_coarse (rowid, embedding, kind)"
+        f" VALUES (?, {coarse_code_sql('?')}, ?)",
+        (chunk_id, vec_bytes, kind),
     )
     conn.execute(
         "INSERT INTO chunks_fts (rowid, chunk_text, tool_result_text) VALUES (?, ?, ?)",

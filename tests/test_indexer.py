@@ -174,6 +174,12 @@ def test_row_consistency_chunks_vec_fts():
 
         assert chunks_count == vec_count, f"chunks={chunks_count} != vec={vec_count}"
         assert chunks_count == fts_count, f"chunks={chunks_count} != fts={fts_count}"
+        coarse_count = conn.execute("SELECT COUNT(*) FROM chunks_coarse").fetchone()[0]
+        assert chunks_count == coarse_count, f"chunks={chunks_count} != coarse={coarse_count}"
+        orphan_coarse = conn.execute(
+            "SELECT COUNT(*) FROM chunks_coarse WHERE rowid NOT IN (SELECT id FROM chunks)"
+        ).fetchone()[0]
+        assert orphan_coarse == 0, f"Found {orphan_coarse} orphan coarse rows"
 
         # No orphan rowids in vec
         orphan_vec = conn.execute(
