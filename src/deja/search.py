@@ -1,8 +1,9 @@
+import json
 import math
 import sqlite3
 from datetime import datetime, timezone
 
-from deja.db import serialize_f32
+from deja.db import coarse_code_sql, serialize_f32
 
 TIME_DECAY_ALPHA = 0.98
 
@@ -14,26 +15,43 @@ def fts5_escape(query: str) -> str:
     escaped = ['"' + t.replace('"', '""') + '"' for t in tokens]
     return " AND ".join(escaped)
 
-# vec0 cannot filter on a metadata column: the KNN picks its neighbours over
-# every chunk, and an excluded kind can eat all of them. Over-fetch and widen
-# until enough rows survive the join, bounded by the corpus itself.
-OVERFETCH_FACTOR = 4
-OVERFETCH_MAX = 2000
+# Coarse-to-fine vector search (#11). A KNN over the float vectors reads
+# every one of them — 3.8 GB on a 2.5M-chunk index, about a minute when the
+# page cache cannot hold it. The coarse pass reads int8 codes instead (a
+# quarter of the bytes) and filters on kind inside vec0, so it runs exactly
+# once. Its pool is then rescored exactly against the stored floats, which
+# keeps `distance` the same L2 value it always was.
+#
+# Measured on 2.5M production chunks with 60 real queries, recall@10 against
+# the exact float search: int8 0.98 from a pool of 100. 1-bit codes are not
+# an option for multilingual-e5-small, whose embeddings share one dominant
+# direction (mean norm 0.93): 0.15 from a pool of 1000, 0.80 mean-centered.
+RESCORE_FACTOR = 5
+RESCORE_MIN = 100
+# vec0 refuses k above 4096.
+RESCORE_MAX = 4096
 
-_VEC_SQL = """
-    WITH vec_results AS (
-        SELECT rowid, distance
-        FROM chunks_vec
-        WHERE embedding MATCH ? AND k = ?
-        ORDER BY distance
+_COARSE_SQL = """
+    SELECT rowid
+    FROM chunks_coarse
+    WHERE embedding MATCH {code} AND k = ? {kind_clause}
+"""
+
+# Driven from json_each so vec0 sees `rowid = ?` once per candidate, a point
+# lookup. `rowid IN (...)` is not pushed into vec0: it walks every row and
+# lets SQLite filter, half a second per query on the production index.
+_RESCORE_SQL = """
+    WITH exact AS (
+        SELECT v.rowid AS id, vec_distance_l2(v.embedding, ?) AS distance
+        FROM json_each(?) j
+        JOIN chunks_vec v ON v.rowid = j.value
     )
     SELECT c.id, c.session_id, c.message_index, c.timestamp,
            c.project_path, c.chunk_text, c.tool_result_text,
-           v.distance
-    FROM vec_results v
-    JOIN chunks c ON c.id = v.rowid
-    {kind_clause}
-    ORDER BY v.distance
+           e.distance
+    FROM exact e
+    JOIN chunks c ON c.id = e.id
+    ORDER BY e.distance
     LIMIT ?
 """
 
@@ -43,22 +61,18 @@ def _vector_search(
 ) -> list[dict]:
     query_embedding = list(model.embed([query]))[0]
     blob = serialize_f32(query_embedding.tolist())
-    sql = _VEC_SQL.format(kind_clause="WHERE c.kind != ?" if exclude_kind else "")
+    pool = min(max(k * RESCORE_FACTOR, RESCORE_MIN), RESCORE_MAX)
 
-    if exclude_kind:
-        # Widening past the corpus only repeats the same full scan.
-        corpus = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        cap = min(OVERFETCH_MAX, max(corpus, k))
-    else:
-        cap = k
+    coarse_sql = _COARSE_SQL.format(
+        code=coarse_code_sql("?"),
+        kind_clause="AND kind != ?" if exclude_kind else "",
+    )
+    params = [blob, pool, exclude_kind] if exclude_kind else [blob, pool]
+    candidates = [r[0] for r in conn.execute(coarse_sql, params).fetchall()]
+    if not candidates:
+        return []
 
-    fetch = k
-    while True:
-        params = [blob, fetch, exclude_kind, k] if exclude_kind else [blob, fetch, k]
-        rows = conn.execute(sql, params).fetchall()
-        if len(rows) >= k or fetch >= cap:
-            break
-        fetch = min(fetch * OVERFETCH_FACTOR, cap)
+    rows = conn.execute(_RESCORE_SQL, [blob, json.dumps(candidates), k]).fetchall()
 
     return [
         {

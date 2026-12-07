@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Search answers in seconds on a large index (#11).** Every vector search
+  brute-forced the float vectors, 3.8 GB on a 2.5M-chunk index, about a
+  minute per pass once the page cache could not hold them. Excluding
+  sub-agent threads then repeated that pass with a wider `k` up to five
+  times. The KNN now runs once over int8 codes in a new `chunks_coarse` vec0
+  table that also carries `kind`, so the filter sits inside the KNN; the
+  candidate pool is rescored exactly against the floats. recall@10 against
+  the exact search is 0.98 on 60 real queries over 2.5M chunks.
+- **Concurrent MCP calls no longer corrupt each other (#11).** The server
+  shared one sqlite connection across worker threads; each call now opens
+  its own.
+- **An in-place schema migration no longer triggers a full re-embed.**
+  `schema_version` left `REBUILD_KEYS`; schema changes stay with `init_db`.
+- **Re-upserting a chunk replaces its vector and full-text row.** vec0 does
+  not support `INSERT OR REPLACE`; the error was swallowed per chunk.
+
+### Schema
+
+- v6 adds `chunks_coarse` (int8[384] + `kind`). Existing indexes migrate in
+  place on the next `deja index`; the codes are derived from the stored
+  floats, nothing is re-embedded (under two minutes for 2.5M chunks).
+
 ## 0.7.0+philflow.1 — 2026-09-16
 
 ### Fork

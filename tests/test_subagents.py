@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 
-from deja.db import init_db
+from deja.db import SCHEMA_VERSION, init_db
 from deja.chunker import make_chunks
 from deja.indexer import get_embedding_model, index_file
 from deja.parsers import claude_code
@@ -175,7 +175,41 @@ def test_v4_index_migrates_in_place_without_dropping_embeddings():
         assert conn.execute("SELECT kind FROM chunks").fetchone()[0] == "main"
         assert conn.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()[0] == "5"
+        ).fetchone()[0] == str(SCHEMA_VERSION)
+        conn.close()
+
+
+def test_v5_index_gets_coarse_codes_from_its_stored_floats():
+    """The v6 migration derives the coarse codes; nothing is re-embedded (#11)."""
+    from deja.search import _vector_search
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "t.db")
+        conn = init_db(db_path)
+        model = get_embedding_model()
+        for n, kind in enumerate(("main", "subagent", "main")):
+            path = os.path.join(tmp, f"s{n}.jsonl")
+            _write_session(path, f"How do I configure nginx? ({n})", "Edit nginx.conf")
+            index_file(conn, model, path, "proj", kind=kind)
+        before = _vector_search(conn, model, "nginx", k=5, exclude_kind="subagent")
+        kinds_before = sorted(conn.execute("SELECT id, kind FROM chunks").fetchall())
+
+        # Roll back to v5: no coarse table.
+        conn.execute("DROP TABLE chunks_coarse")
+        conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
+        conn.commit()
+        conn.close()
+
+        conn = init_db(db_path)
+        assert conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()[0] == str(SCHEMA_VERSION)
+        assert sorted(conn.execute(
+            "SELECT rowid, kind FROM chunks_coarse").fetchall()) == kinds_before
+        after = _vector_search(conn, model, "nginx", k=5, exclude_kind="subagent")
+        assert [(r["id"], r["distance"]) for r in after] == [
+            (r["id"], r["distance"]) for r in before
+        ]
         conn.close()
 
 
@@ -281,10 +315,55 @@ def test_newer_schema_is_not_stamped_backwards():
         conn.close()
 
 
-def test_vector_search_stops_when_the_index_is_exhausted():
-    with tempfile.TemporaryDirectory() as tmp:
-        from deja.search import _vector_search
+class _CountingConn:
+    def __init__(self, inner, calls):
+        self._inner = inner
+        self._calls = calls
 
+    def execute(self, sql, *args):
+        self._calls.append(sql)
+        return self._inner.execute(sql, *args)
+
+
+def test_vector_search_runs_one_knn_pass_when_subagents_dominate():
+    """The kind filter must sit inside the KNN, not be widened around it (#11).
+
+    Every KNN pass is a scan over the whole index; repeating it with a wider
+    k until enough main rows survive turned one search into several minutes.
+    """
+    from deja.search import _vector_search
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = init_db(os.path.join(tmp, "t.db"))
+        model = get_embedding_model()
+        main = os.path.join(tmp, "main.jsonl")
+        _write_session(main, "How do I configure nginx?", "Edit nginx.conf")
+        index_file(conn, model, main, "proj", kind="main")
+        # More chunks than k, so a post-filter would have to widen.
+        for n in range(30):
+            sub = os.path.join(tmp, f"agent-{n}.jsonl")
+            _write_session(sub, f"How do I configure nginx? ({n})", "proxy_pass here")
+            index_file(conn, model, sub, "proj", kind="subagent")
+
+        calls = []
+        hits = _vector_search(
+            _CountingConn(conn, calls), model, "nginx", k=20, exclude_kind="subagent"
+        )
+        knn_calls = [c for c in calls if "MATCH" in c]
+        assert len(knn_calls) == 1, f"{len(knn_calls)} KNN passes for one search"
+        assert hits, "main rows must be found"
+        kinds = {
+            conn.execute("SELECT kind FROM chunks WHERE id = ?", (h["id"],)).fetchone()[0]
+            for h in hits
+        }
+        assert kinds == {"main"}
+        conn.close()
+
+
+def test_vector_search_on_a_subagent_only_index_returns_nothing_in_one_pass():
+    from deja.search import _vector_search
+
+    with tempfile.TemporaryDirectory() as tmp:
         conn = init_db(os.path.join(tmp, "t.db"))
         model = get_embedding_model()
         sub = os.path.join(tmp, "agent-only.jsonl")
@@ -292,19 +371,10 @@ def test_vector_search_stops_when_the_index_is_exhausted():
         index_file(conn, model, sub, "proj", kind="subagent")
 
         calls = []
-
-        class _Counting:
-            def __init__(self, inner):
-                self._inner = inner
-
-            def execute(self, sql, *args):
-                calls.append(sql)
-                return self._inner.execute(sql, *args)
-
-        counting = _Counting(conn)
-        assert _vector_search(counting, model, "nginx", k=100, exclude_kind="subagent") == []
-        knn_calls = [c for c in calls if "chunks_vec" in c]
-        assert len(knn_calls) == 1, f"widened past an exhausted index: {len(knn_calls)}"
+        assert _vector_search(
+            _CountingConn(conn, calls), model, "nginx", k=100, exclude_kind="subagent"
+        ) == []
+        assert len([c for c in calls if "MATCH" in c]) == 1
         conn.close()
 
 

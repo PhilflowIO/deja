@@ -174,6 +174,12 @@ def test_row_consistency_chunks_vec_fts():
 
         assert chunks_count == vec_count, f"chunks={chunks_count} != vec={vec_count}"
         assert chunks_count == fts_count, f"chunks={chunks_count} != fts={fts_count}"
+        coarse_count = conn.execute("SELECT COUNT(*) FROM chunks_coarse").fetchone()[0]
+        assert chunks_count == coarse_count, f"chunks={chunks_count} != coarse={coarse_count}"
+        orphan_coarse = conn.execute(
+            "SELECT COUNT(*) FROM chunks_coarse WHERE rowid NOT IN (SELECT id FROM chunks)"
+        ).fetchone()[0]
+        assert orphan_coarse == 0, f"Found {orphan_coarse} orphan coarse rows"
 
         # No orphan rowids in vec
         orphan_vec = conn.execute(
@@ -526,3 +532,28 @@ def test_cuda_provider_carries_arena_options():
                 _os.environ.pop(key, None)
             else:
                 _os.environ[key] = value
+
+
+def test_upserting_an_existing_chunk_replaces_its_vector_and_text():
+    """vec0 rejects INSERT OR REPLACE; the update branch must not keep stale rows."""
+    import numpy as np
+    from deja.indexer import _upsert_chunk
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = init_db(os.path.join(tmp, "test.db"))
+        chunk = {"session_id": "s", "message_index": 0, "split_index": 0,
+                 "timestamp": "2026-06-01T10:00:00Z", "project_path": "/p",
+                 "chunk_text": "first wording", "tool_result_text": ""}
+        first = np.zeros(384, dtype=np.float32); first[0] = 1.0
+        second = np.zeros(384, dtype=np.float32); second[1] = 1.0
+        _upsert_chunk(conn, chunk, first)
+        _upsert_chunk(conn, dict(chunk, chunk_text="second wording"), second)
+
+        (cid,) = conn.execute("SELECT id FROM chunks").fetchone()
+        (stored,) = conn.execute(
+            "SELECT embedding FROM chunks_vec WHERE rowid = ?", (cid,)).fetchone()
+        assert np.frombuffer(stored, dtype=np.float32)[1] == 1.0, "stale vector kept"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'second'"
+        ).fetchone()[0] == 1, "stale full-text row kept"
+        conn.close()

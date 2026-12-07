@@ -6,7 +6,7 @@ import sys
 
 import sqlite_vec
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
 EMBEDDING_DIM = 384
 
@@ -15,8 +15,11 @@ EMBEDDING_DIM = 384
 # mismatch makes `deja index` rebuild rather than resume. `writer_version` is
 # recorded but does not trigger a rebuild on its own: most releases change
 # nothing about what is stored, and a two-hour reindex per patch release is a
-# guard people switch off.
-REBUILD_KEYS = ("schema_version", "parser_version", "embedding_model", "embedding_dim")
+# guard people switch off. `schema_version` is not here either: init_db owns
+# schema changes, migrating additive ones in place and dropping the tables for
+# anything else. Listing it here too would re-embed an index that was just
+# migrated with every embedding intact.
+REBUILD_KEYS = ("parser_version", "embedding_model", "embedding_dim")
 
 
 def writer_version() -> str:
@@ -76,6 +79,23 @@ def stale_identity(stored: dict) -> list[str]:
 def serialize_f32(vector: list[float]) -> bytes:
     return struct.pack("%sf" % len(vector), *vector)
 
+
+def coarse_code_sql(float_expr: str) -> str:
+    """SQL turning a float[384] expression into its int8 coarse code.
+
+    One expression for the indexer, the migration and the query, so a code
+    can never be compared against one built a different way.
+    """
+    return f"vec_quantize_int8({float_expr}, 'unit')"
+
+
+_COARSE_TABLE_SQL = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_coarse USING vec0(
+        embedding int8[384],
+        kind text
+    )
+"""
+
 # Version -> statements that upgrade the previous version in place. A version
 # listed here adds columns only, so the existing rows and — crucially — the
 # existing embeddings survive. Anything not listed falls back to a rebuild.
@@ -86,6 +106,14 @@ ADDITIVE_MIGRATIONS = {
         "ALTER TABLE chunks ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'",
         "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'",
         "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT",
+    ],
+    # The coarse codes are derived from the stored floats, so the backfill
+    # re-embeds nothing: under two minutes for 2.5M chunks (#11).
+    6: [
+        _COARSE_TABLE_SQL,
+        f"""INSERT INTO chunks_coarse (rowid, embedding, kind)
+            SELECT v.rowid, {coarse_code_sql("v.embedding")}, c.kind
+            FROM chunks_vec v JOIN chunks c ON c.id = v.rowid""",
     ],
 }
 
@@ -169,6 +197,7 @@ def _migrate_if_needed(conn: sqlite3.Connection):
         DROP TABLE IF EXISTS chunks;
         DROP TABLE IF EXISTS indexed_files;
         DROP TABLE IF EXISTS chunks_vec;
+        DROP TABLE IF EXISTS chunks_coarse;
         DROP TABLE IF EXISTS chunks_fts;
         DROP TABLE IF EXISTS sessions;
         DROP TABLE IF EXISTS tool_calls;
@@ -250,6 +279,8 @@ def init_db(db_path: str) -> sqlite3.Connection:
         )
     """)
 
+    conn.execute(_COARSE_TABLE_SQL)
+
     conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
             chunk_text,
@@ -288,7 +319,9 @@ def get_meta(conn: sqlite3.Connection) -> dict:
     return {k: v for k, v in rows}
 
 def open_db_readonly(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
+    # Bound to the opening thread on purpose: a connection that crosses
+    # threads shares its statement cache with every caller (#11).
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)

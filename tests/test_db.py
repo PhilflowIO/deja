@@ -182,4 +182,10 @@ def test_stale_identity_flags_a_foreign_writer_but_not_a_new_release():
     other_model = dict(current, embedding_model="BAAI/bge-m3", embedding_dim="1024")
     assert set(stale_identity(other_model)) == {"embedding_model", "embedding_dim"}
 
-    assert "schema_version" in stale_identity({})
+    # Schema changes belong to init_db: an additive one migrates in place and
+    # keeps every embedding, anything else drops the tables itself. Flagging it
+    # here as well turned an in-place migration into a full re-embed.
+    older_schema = dict(current, schema_version=str(int(current["schema_version"]) - 1))
+    assert stale_identity(older_schema) == []
+
+    assert "parser_version" in stale_identity({})
