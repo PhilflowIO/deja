@@ -15,8 +15,11 @@ EMBEDDING_DIM = 384
 # mismatch makes `deja index` rebuild rather than resume. `writer_version` is
 # recorded but does not trigger a rebuild on its own: most releases change
 # nothing about what is stored, and a two-hour reindex per patch release is a
-# guard people switch off.
-REBUILD_KEYS = ("schema_version", "parser_version", "embedding_model", "embedding_dim")
+# guard people switch off. `schema_version` is not here either: init_db owns
+# schema changes, migrating additive ones in place and dropping the tables for
+# anything else. Listing it here too would re-embed an index that was just
+# migrated with every embedding intact.
+REBUILD_KEYS = ("parser_version", "embedding_model", "embedding_dim")
 
 
 def writer_version() -> str:
