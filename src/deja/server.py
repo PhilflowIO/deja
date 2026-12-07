@@ -51,16 +51,19 @@ async def lifespan(server):
     index_path = get_index_path()
     if not os.path.exists(index_path):
         print(f"[deja] index not found at {index_path}, search will fail", file=sys.stderr)
-        yield {"model": None, "db": None}
+        yield {"model": None, "index_path": None}
         return
 
     try:
-        db = open_db_readonly(index_path)
-        problem = _schema_problem(db)
+        conn = open_db_readonly(index_path)
+        try:
+            problem = _schema_problem(conn)
+        finally:
+            conn.close()
     except sqlite3.DatabaseError as e:
         print(f"[deja] cannot open index at {index_path}: {e}", file=sys.stderr)
         yield {
-            "model": None, "db": None,
+            "model": None, "index_path": None,
             "unavailable": f"Index at {index_path} is unreadable ({e}). "
                            "Run 'deja index' to rebuild it.",
         }
@@ -71,13 +74,36 @@ async def lifespan(server):
         # only reports that the connection closed. Stay up and let each tool
         # answer with something the user can act on.
         print(f"[deja] {problem}", file=sys.stderr)
-        db.close()
-        yield {"model": None, "db": None, "unavailable": problem}
+        yield {"model": None, "index_path": None, "unavailable": problem}
         return
 
     print("[deja] ready", file=sys.stderr)
-    yield {"model": _LazyModel(), "db": db, "unavailable": None}
-    db.close()
+    yield {"model": _LazyModel(), "index_path": index_path, "unavailable": None}
+
+
+def _index_path(ctx: Context) -> str:
+    lc = ctx.lifespan_context
+    if lc.get("index_path") is None:
+        raise ToolError(lc.get("unavailable") or "Index not loaded. Run 'deja index' first.")
+    return lc["index_path"]
+
+
+async def _run(index_path: str, fn, *args):
+    """Run fn(conn, *args) in a worker thread on a connection of its own.
+
+    Tool calls run concurrently. A sqlite connection shared between them also
+    shares pysqlite's statement cache, so two identical queries step the same
+    statement and one of them reads the other's reset cursor (#11). Opening
+    per call costs well under a millisecond next to the search itself.
+    """
+    def call():
+        conn = open_db_readonly(index_path)
+        try:
+            return fn(conn, *args)
+        finally:
+            conn.close()
+
+    return await asyncio.to_thread(call)
 
 
 mcp = FastMCP("deja", lifespan=lifespan)
@@ -182,14 +208,10 @@ async def search(
       Off by default; turn it on for full recall when the answer likely lives
       in delegated work (research, generated code, sub-agent-only tool calls).
     """
-    lc = ctx.lifespan_context
-    lazy_model = lc.get("model")
-    db = lc.get("db")
-    if lazy_model is None or db is None:
-        raise ToolError(lc.get("unavailable") or "Index not loaded. Run 'deja index' first.")
-    model = await asyncio.to_thread(lazy_model.get)
-    return await asyncio.to_thread(
-        _do_search, db, model, query, limit, project, source,
+    index_path = _index_path(ctx)
+    model = await asyncio.to_thread(ctx.lifespan_context["model"].get)
+    return await _run(
+        index_path, _do_search, model, query, limit, project, source,
         git_branch, git_branch_prefix, date_from, date_to, include_subagents,
     )
 
@@ -197,11 +219,7 @@ async def search(
 @mcp.tool()
 async def get_context(chunk_id: int, window: int = 2, ctx: Context = None) -> dict:
     """Get a chunk with surrounding context. Returns the anchor chunk and neighboring turns (±window by message_index) from the same session."""
-    lc = ctx.lifespan_context
-    db = lc.get("db")
-    if db is None:
-        raise ToolError(lc.get("unavailable") or "Index not loaded. Run 'deja index' first.")
-    anchor_id, chunks = await asyncio.to_thread(_do_get_context, db, chunk_id, window)
+    anchor_id, chunks = await _run(_index_path(ctx), _do_get_context, chunk_id, window)
     if anchor_id is None:
         raise ToolError(f"Chunk {chunk_id} not found in index.")
     return {"anchor_id": anchor_id, "chunks": chunks}
@@ -214,21 +232,13 @@ async def list_subagent_threads(session_id: str, ctx: Context = None) -> list[di
     Pair with a `search` hit: a result whose kind is 'subagent' carries the
     parent in `parent_session_id`, and this walks the same link the other way.
     """
-    lc = ctx.lifespan_context
-    db = lc.get("db")
-    if db is None:
-        raise ToolError(lc.get("unavailable") or "Index not loaded. Run 'deja index' first.")
-    return await asyncio.to_thread(_do_list_subagents, db, session_id)
+    return await _run(_index_path(ctx), _do_list_subagents, session_id)
 
 
 @mcp.tool()
 async def get_session_chunks(session_id: str, ctx: Context = None) -> list[dict]:
     """Get indexed chunks for a session by session_id. Returns chunk_text fragments, not original messages. Long turns may be split with overlap."""
-    lc = ctx.lifespan_context
-    db = lc.get("db")
-    if db is None:
-        raise ToolError(lc.get("unavailable") or "Index not loaded. Run 'deja index' first.")
-    results = await asyncio.to_thread(_do_get_session, db, session_id)
+    results = await _run(_index_path(ctx), _do_get_session, session_id)
     if not results:
         raise ToolError(f"Session '{session_id}' not found in index.")
     return results
