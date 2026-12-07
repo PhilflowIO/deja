@@ -285,14 +285,10 @@ def _upsert_chunk(conn, chunk: dict, embedding):
              chunk["chunk_text"], chunk.get("tool_result_text", ""),
              source, kind, git_branch, chunk_id),
         )
-        conn.execute(
-            "INSERT OR REPLACE INTO chunks_vec (rowid, embedding) VALUES (?, ?)",
-            (chunk_id, vec_bytes),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO chunks_fts (rowid, chunk_text, tool_result_text) VALUES (?, ?, ?)",
-            (chunk_id, chunk["chunk_text"], chunk.get("tool_result_text", "")),
-        )
+        # vec0 rejects INSERT OR REPLACE with a UNIQUE error, which the caller
+        # swallowed: the row kept its old vector and its old full-text entry.
+        conn.execute("DELETE FROM chunks_vec WHERE rowid = ?", (chunk_id,))
+        conn.execute("DELETE FROM chunks_fts WHERE rowid = ?", (chunk_id,))
     else:
         cursor = conn.execute(
             """INSERT INTO chunks
@@ -303,14 +299,15 @@ def _upsert_chunk(conn, chunk: dict, embedding):
              chunk.get("tool_result_text", ""), source, kind, git_branch),
         )
         chunk_id = cursor.lastrowid
-        conn.execute(
-            "INSERT INTO chunks_vec (rowid, embedding) VALUES (?, ?)",
-            (chunk_id, vec_bytes),
-        )
-        conn.execute(
-            "INSERT INTO chunks_fts (rowid, chunk_text, tool_result_text) VALUES (?, ?, ?)",
-            (chunk_id, chunk["chunk_text"], chunk.get("tool_result_text", "")),
-        )
+
+    conn.execute(
+        "INSERT INTO chunks_vec (rowid, embedding) VALUES (?, ?)",
+        (chunk_id, vec_bytes),
+    )
+    conn.execute(
+        "INSERT INTO chunks_fts (rowid, chunk_text, tool_result_text) VALUES (?, ?, ?)",
+        (chunk_id, chunk["chunk_text"], chunk.get("tool_result_text", "")),
+    )
 
 def _update_file_meta(conn, path: str, completed_offset: int = None,
                       source: str = "claude-code", next_message_index: int = None,
