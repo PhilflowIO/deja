@@ -20,7 +20,8 @@
 | Claude Code | `~/.claude/projects/*/*.jsonl` | Supported |
 | Claude Code sub-agents | `~/.claude/projects/*/*/subagents/*.jsonl` | Supported (v0.7+) |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` | Supported (v0.4+) |
-| Cursor / Gemini / OpenCode | — | Planned ([#8](https://github.com/CynepMyx/deja/issues/8)) |
+| Antigravity CLI (`agy`, Gemini) | `~/.gemini/antigravity-cli/conversations/*.db` | Supported, incl. sub-agents |
+| Cursor / OpenCode | — | Planned ([#8](https://github.com/CynepMyx/deja/issues/8)) |
 
 ## How it works
 
@@ -62,6 +63,7 @@ deja index                       # incremental, all sources
 deja index --reindex             # full rebuild
 deja index --source claude-code  # only Claude Code sessions
 deja index --source codex        # only Codex CLI sessions
+deja index --source agy          # only Antigravity CLI conversations
 ```
 
 Scans every supported source by default. Filter with `--source`.
@@ -116,7 +118,7 @@ Restart Claude Code — deja will appear as a connected MCP server.
 - `query` (string) — what to search for
 - `limit` (int, default 10) — max results
 - `project` (string, optional) — filter by project
-- `source` (string, optional) — filter by source: `claude-code`, `codex`
+- `source` (string, optional) — filter by source: `claude-code`, `codex`, `agy`
 - `include_subagents` (bool, default false) — also search sub-agent threads
 - `date_from` / `date_to` (string, optional) — ISO date range
 

@@ -4,6 +4,7 @@ from itertools import islice
 from fastembed import TextEmbedding
 from fastembed.text.text_embedding import PoolingType, ModelSource
 from deja.db import coarse_code_sql, serialize_f32, EMBEDDING_DIM, EMBEDDING_MODEL
+from deja.parsers.base import file_stat as _file_stat
 from deja.parsers.base import parent_session_id as _parent_session_id
 from deja.parsers.registry import get_parser
 from deja.chunker import make_chunks
@@ -74,7 +75,7 @@ def get_embedding_model() -> TextEmbedding:
         pass  # already registered
     return TextEmbedding(model_name=EMBEDDING_MODEL, **_embedding_runtime())
 
-def check_needs_reindex(conn, path: str) -> bool | str:
+def check_needs_reindex(conn, path: str, stat_result=None) -> bool | str:
     row = conn.execute(
         "SELECT last_offset, last_mtime, last_size FROM indexed_files WHERE path = ?",
         (path,),
@@ -83,7 +84,7 @@ def check_needs_reindex(conn, path: str) -> bool | str:
         return "full"
 
     last_offset, last_mtime, last_size = row
-    stat = os.stat(path)
+    stat = stat_result if stat_result is not None else os.stat(path)
     current_size = stat.st_size
     current_mtime = stat.st_mtime
 
@@ -204,7 +205,9 @@ def index_file(
     kind: str = "main",
 ):
     session_id = os.path.splitext(os.path.basename(path))[0]
-    needs = check_needs_reindex(conn, path)
+    parser = get_parser(source)
+    stat_before = _file_stat(parser, path)
+    needs = check_needs_reindex(conn, path, stat_before)
 
     if needs == False:
         return
@@ -218,8 +221,6 @@ def index_file(
         offset, start_message_index = _get_resume_state(conn, session_id, path)
         _delete_chunks_from(conn, session_id, start_message_index)
 
-    stat_before = os.stat(path)
-    parser = get_parser(source)
     parent_id = _parent_session_id(parser, path)
     turns_gen = parser.parse(path, offset=offset, start_message_index=start_message_index)
     indexed_any = False

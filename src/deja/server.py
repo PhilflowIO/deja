@@ -201,7 +201,7 @@ async def search(
 ) -> list[dict]:
     """Search past AI agent sessions by meaning. Returns relevant conversation chunks with context.
 
-    source: optional filter, e.g. 'claude-code' or 'codex'.
+    source: optional filter, e.g. 'claude-code', 'codex' or 'agy'.
     git_branch: filter by exact git branch captured at message time (Claude Code only for now).
     git_branch_prefix: filter by branch prefix, e.g. 'feature/' matches feature/*.
     include_subagents: also search threads a session delegated to a sub-agent.

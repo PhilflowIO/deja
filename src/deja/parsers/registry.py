@@ -1,4 +1,4 @@
-from deja.parsers import claude_code, codex, review_extract
+from deja.parsers import agy, claude_code, codex, review_extract
 
 # Bump whenever a parser changes what text ends up in a chunk. The stored
 # value is compared against this one on every `deja index`, and a mismatch
@@ -11,6 +11,7 @@ from deja.parsers import claude_code, codex, review_extract
 PARSER_VERSION = 2
 
 PARSERS = {
+    agy.SOURCE: agy,
     claude_code.SOURCE: claude_code,
     codex.SOURCE: codex,
     review_extract.SOURCE: review_extract,

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Features
+
+- **Antigravity CLI (`agy`, Gemini) as a source.** `deja index --source agy`
+  (and `all`) reads `~/.gemini/antigravity-cli/conversations/<id>.db`: one
+  SQLite database per conversation, each trajectory step a protobuf blob,
+  decoded from the wire format without a schema dependency. Turns carry user
+  input and messages from other agents, the model's responses, tool calls and
+  tool output, timestamps, token usage, cwd and git branch. Sub-agent
+  conversations are indexed as `kind=subagent` with their parent session.
+- **Parsers can fingerprint a session spread over several files.** An
+  optional `file_stat` hook replaces `os.stat` for change detection; `agy`
+  uses it to count the SQLite write-ahead log, where new steps sit until a
+  checkpoint.
+
 ### Fixes
 
 - **Search answers in seconds on a large index (#11).** Every vector search
