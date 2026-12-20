@@ -17,6 +17,7 @@ import glob
 import os
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Generator, Iterator
 
@@ -178,7 +179,7 @@ def _uri_to_path(uri: str) -> str:
 
 def _connect(path: str) -> sqlite3.Connection:
     """Open read-only; never let a reader checkpoint or alter agy's files."""
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def _trajectory_metadata(conn: sqlite3.Connection) -> dict:
