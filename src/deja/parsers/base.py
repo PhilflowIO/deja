@@ -1,3 +1,4 @@
+import os
 from typing import Iterator, Protocol
 
 
@@ -9,6 +10,18 @@ def parent_session_id(parser, path: str) -> str | None:
     """
     lookup = getattr(parser, "parent_session_id", None)
     return lookup(path) if lookup else None
+
+
+def file_stat(parser, path: str):
+    """Change fingerprint of a session file (`st_size`, `st_mtime`).
+
+    Optional per parser: a source whose session lives in more than one file
+    (a SQLite database plus its write-ahead log) defines `file_stat` so that
+    a write landing only in the side file still counts as a change. Every
+    other source is fingerprinted by `os.stat` of the file itself.
+    """
+    lookup = getattr(parser, "file_stat", None)
+    return lookup(path) if lookup else os.stat(path)
 
 
 class Parser(Protocol):
