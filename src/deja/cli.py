@@ -372,7 +372,7 @@ def main():
         "--source",
         default=None,
         choices=all_sources(),
-        help="Filter by source (claude-code, codex, ...)",
+        help="Filter by source (claude-code, codex, agy, ...)",
     )
     sr.add_argument(
         "--include-subagents",
