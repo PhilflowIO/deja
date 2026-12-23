@@ -16,8 +16,21 @@
   uses it to count the SQLite write-ahead log, where new steps sit until a
   checkpoint.
 
+- **Sessions from other machines.** `DEJA_EXTRA_HOMES` names further home
+  directories to search, for example mirrors (`/data/mirror/servers/*`, several
+  patterns separated by `:`). Every source is looked up in each of them. A
+  session present in several places is indexed once, from its largest copy, and
+  keeps its chunks when another copy disappears. Set the variable for every
+  `deja index` run on that index: sessions a run no longer finds are removed.
+
 ### Fixes
 
+- **Codex sub-agent rollouts are indexed (#16).** Newer Codex versions hand a
+  sub-agent its task as an `agent_message`, not as a user message, and the
+  parser skipped everything until it saw a user message. A task now opens a
+  turn, and work without any request before it is kept as well. Files that were
+  recorded without a single chunk are read once more on the next `deja index`;
+  the rest of the index stays as it is. The input of custom tool calls is kept.
 - **`limit` is honoured.** Each search lane stopped at 20 candidates, so
   `limit=100` returned 20-22 results. Lanes now draw as many as were asked
   for, between 100 and 400. Texts are read only for the returned results, so

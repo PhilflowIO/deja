@@ -214,14 +214,14 @@ def _workspace(meta: dict) -> tuple[str, str | None]:
 
 
 def discover() -> Iterator[tuple[str, str, str]]:
-    root = config.AGY_CONVERSATIONS_DIR
-    if not os.path.isdir(root):
-        return
-    for path in sorted(glob.iglob(os.path.join(root, "*.db"))):
-        meta = _read_metadata(path)
-        cwd, _ = _workspace(meta)
-        kind = "subagent" if _str(meta, F_TRAJ_PARENT) else "main"
-        yield path, cwd, kind
+    for root in config.session_roots(
+        config.AGY_CONVERSATIONS_DIR, ".gemini", "antigravity-cli", "conversations"
+    ):
+        for path in sorted(glob.iglob(os.path.join(root, "*.db"))):
+            meta = _read_metadata(path)
+            cwd, _ = _workspace(meta)
+            kind = "subagent" if _str(meta, F_TRAJ_PARENT) else "main"
+            yield path, cwd, kind
 
 
 def parent_session_id(path: str) -> str | None:

@@ -118,19 +118,98 @@ def test_developer_and_reasoning_skipped():
         assert "thinking" not in turns[0]["assistant_text"]
 
 
-def test_assistant_before_user_is_dropped():
-    """Codex sometimes emits a leading assistant. With no pending user, skip it."""
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "s.jsonl")
-        _write_jsonl(path, [
-            _session_meta(),
-            _msg("assistant", "stray"),
-            _msg("user", "real question"),
-            _msg("assistant", "real answer"),
-        ])
-        turns = list(codex.parse(path))
-        assert len(turns) == 1
-        assert "stray" not in turns[0]["assistant_text"]
+def _agent_message(kind, ts="2026-03-28T00:00:01.000Z"):
+    return {
+        "timestamp": ts,
+        "type": "response_item",
+        "payload": {
+            "type": "agent_message",
+            "author": "/root",
+            "recipient": "/root/build_shed",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": f"Message Type: {kind}\nTask name: /root/build_shed\nPayload:\n",
+                },
+                {"type": "encrypted_content", "encrypted_content": "opaque"},
+            ],
+        },
+    }
+
+
+def test_assistant_before_user_keeps_its_own_turn(tmp_path):
+    """Work without a preceding request is indexed, apart from the next question."""
+    path = str(tmp_path / "s.jsonl")
+    _write_jsonl(path, [
+        _session_meta(),
+        _msg("assistant", "stray"),
+        _msg("user", "real question"),
+        _msg("assistant", "real answer"),
+    ])
+    turns = list(codex.parse(path))
+    assert [(t["user_text"], t["assistant_text"]) for t in turns] == [
+        ("", "stray"),
+        ("real question", "real answer"),
+    ]
+
+
+def test_subagent_task_opens_a_turn(tmp_path):
+    """A delegated rollout holds no user message, only agent messages."""
+    path = str(tmp_path / "s.jsonl")
+    _write_jsonl(path, [
+        _session_meta(),
+        _agent_message("NEW_TASK"),
+        _msg("assistant", "shed built"),
+        _agent_message("MESSAGE"),
+        _msg("assistant", "door added"),
+        _agent_message("NEW_TASK"),
+        _msg("assistant", "shed painted"),
+    ])
+    turns = list(codex.parse(path))
+    assert [t["assistant_text"] for t in turns] == ["shed built\n\ndoor added", "shed painted"]
+    assert "/root/build_shed" in turns[0]["user_text"]
+    assert "opaque" not in json.dumps(turns)
+
+
+def test_rollout_without_any_request_resumes_without_duplicates(tmp_path):
+    """The open turn is provisional and starts at its first line, so a resume
+    replaces it instead of adding to it."""
+    path = str(tmp_path / "s.jsonl")
+    head = [_session_meta(), _function_call("shell", "ls"), _msg("assistant", "part one")]
+    _write_jsonl(path, head)
+    first, = codex.parse(path)
+    assert first["provisional"] is True
+
+    _write_jsonl(path, head + [_msg("assistant", "part two")])
+    second, = codex.parse(
+        path, offset=first["completed_offset"], start_message_index=first["message_index"]
+    )
+    assert second["message_index"] == first["message_index"]
+    assert second["assistant_text"] == "part one\n\npart two"
+    assert "[Tool: shell] ls" in second["tool_result_text"]
+
+
+def test_subagent_rollout_is_redacted(tmp_path):
+    secret = "ghp_" + "a1B2" * 9
+    path = str(tmp_path / "s.jsonl")
+    _write_jsonl(path, [
+        _session_meta(), _agent_message("NEW_TASK"), _msg("assistant", f"token {secret}"),
+        _function_output(f"token {secret}"),
+    ])
+    turns = list(codex.parse(path))
+    assert turns and secret not in json.dumps(turns)
+
+
+def test_custom_tool_input_is_kept(tmp_path):
+    path = str(tmp_path / "s.jsonl")
+    _write_jsonl(path, [
+        _session_meta(), _msg("user", "q"),
+        {"type": "response_item", "payload": {
+            "type": "custom_tool_call", "name": "apply_patch", "input": "add roof"}},
+        _msg("assistant", "a"),
+    ])
+    turn, = codex.parse(path)
+    assert "[Tool: apply_patch] add roof" in turn["tool_result_text"]
 
 
 def test_user_without_assistant_not_yielded():

@@ -15,9 +15,15 @@ from deja.db import (
     stale_identity,
     SCHEMA_VERSION,
 )
-from deja.indexer import get_embedding_model, index_file, gc_orphans
+from deja.indexer import (
+    gc_orphans,
+    get_embedding_model,
+    index_file,
+    requeue_empty_files,
+    select_copies,
+)
 from deja.config import get_index_dir, get_index_path
-from deja.parsers.registry import all_sources, get_parser
+from deja.parsers.registry import EMPTY_FILE_REVISIONS, all_sources, get_parser
 
 def _require_current_schema(conn):
     """Exit with an actionable message instead of a column-missing traceback."""
@@ -110,18 +116,30 @@ def cmd_index(args):
         sources = all_sources() if args.source == "all" else [args.source]
         print(f"[deja] sources: {', '.join(sources)}", file=sys.stderr)
 
+        for src in sources:
+            if src in EMPTY_FILE_REVISIONS:
+                count = requeue_empty_files(conn, src, EMPTY_FILE_REVISIONS[src])
+                if count:
+                    print(
+                        f"[deja] {src}: reading {count} file(s) without chunks again",
+                        file=sys.stderr,
+                    )
+
         print("[deja] loading embedding model...", file=sys.stderr)
         model = get_embedding_model()
 
-        files = _collect_files(sources)
-        print(f"[deja] found {len(files)} JSONL files", file=sys.stderr)
+        discovered = _collect_files(sources)
+        files = select_copies(conn, discovered)
+        copies = len(discovered) - len(files)
+        suffix = f", {copies} further copies of the same sessions" if copies else ""
+        print(f"[deja] found {len(files)} JSONL files{suffix}", file=sys.stderr)
 
-        known_paths = set()
+        # Everything discovered, not only what gets indexed below: a further copy
+        # is no orphan, and a file skipped as unreadable keeps the chunks it
+        # already has -- unreadable now is not the same as gone.
+        known_paths = {path for path, *_ in discovered}
         skipped = 0
         for i, (path, project, src, kind) in enumerate(files):
-            # Added before indexing, so a file skipped below keeps the chunks it
-            # already has: unreadable now is not the same as gone.
-            known_paths.add(path)
             label = src if kind == "main" else f"{src}/{kind}"
             print(
                 f"[deja] [{i+1}/{len(files)}] [{label}] {os.path.basename(path)}",
