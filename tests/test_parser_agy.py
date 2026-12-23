@@ -303,6 +303,25 @@ def test_file_stat_counts_the_write_ahead_log(tmp_path):
     assert with_wal.st_size == without.st_size + 4096
 
 
+def test_an_empty_write_ahead_log_is_no_change(tmp_path):
+    """Every process that opens the database leaves a new one behind."""
+    path = make_conversation(tmp_path, "c1", [user_step("q"), planner_step("a")])
+    before = agy.file_stat(path)
+    wal = f"{path}-wal"
+    open(wal, "w").close()
+    os.utime(wal, (before.st_mtime + 60, before.st_mtime + 60))
+    assert agy.file_stat(path) == before
+
+
+def test_completeness_counts_steps_not_bytes(tmp_path):
+    path = make_conversation(tmp_path, "c1", [user_step("q"), planner_step("a")])
+    steps = agy.completeness(path)
+    with open(f"{path}-wal", "w"):
+        pass
+    assert agy.completeness(path) == steps == 2
+    assert agy.completeness(str(tmp_path / "missing.db")) == -1
+
+
 def test_index_file_picks_up_steps_that_only_reached_the_wal(tmp_path):
     from deja.db import init_db
     from deja.indexer import get_embedding_model, index_file

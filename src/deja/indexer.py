@@ -1,9 +1,11 @@
 import os
 import sys
 from itertools import islice
+from types import SimpleNamespace
 from fastembed import TextEmbedding
 from fastembed.text.text_embedding import PoolingType, ModelSource
 from deja.db import coarse_code_sql, serialize_f32, EMBEDDING_DIM, EMBEDDING_MODEL
+from deja.parsers.base import completeness as _completeness
 from deja.parsers.base import file_stat as _file_stat
 from deja.parsers.base import parent_session_id as _parent_session_id
 from deja.parsers.registry import get_parser
@@ -196,6 +198,23 @@ def _iter_batches(iterator, size):
             break
         yield batch
 
+def _forget_other_copies(conn, path: str, source: str):
+    """Drop the resume state of every other file of this session.
+
+    It describes chunks that a full read of `path` replaces. Kept, it would
+    mark that file as done although nothing of it is left in the index.
+    """
+    name = os.path.basename(path)
+    rows = conn.execute(
+        "SELECT path FROM indexed_files WHERE source = ? AND path != ?"
+        " AND substr(path, ?) = ?",
+        (source, path, -len(name), name),
+    ).fetchall()
+    for (other,) in rows:
+        if os.path.basename(other) == name:
+            conn.execute("DELETE FROM indexed_files WHERE path = ?", (other,))
+
+
 def index_file(
     conn,
     model: TextEmbedding,
@@ -204,7 +223,7 @@ def index_file(
     source: str = "claude-code",
     kind: str = "main",
 ):
-    session_id = os.path.splitext(os.path.basename(path))[0]
+    session_id = session_id_of(path)
     parser = get_parser(source)
     stat_before = _file_stat(parser, path)
     needs = check_needs_reindex(conn, path, stat_before)
@@ -217,13 +236,14 @@ def index_file(
 
     if needs == "full":
         _delete_file_chunks(conn, session_id)
+        _forget_other_copies(conn, path, source)
     elif needs == "incremental":
         offset, start_message_index = _get_resume_state(conn, session_id, path)
         _delete_chunks_from(conn, session_id, start_message_index)
 
     parent_id = _parent_session_id(parser, path)
     turns_gen = parser.parse(path, offset=offset, start_message_index=start_message_index)
-    indexed_any = False
+    resume = (offset, start_message_index)
 
     for batch_turns in _iter_batches(turns_gen, TURNS_PER_BATCH):
         chunks = []
@@ -259,13 +279,17 @@ def index_file(
         batch_offset = last.get("completed_offset", None)
         next_idx = last["message_index"] if last.get("provisional") else last["message_index"] + 1
         if batch_offset is not None:
-            _update_file_meta(conn, path, batch_offset, source=source, next_message_index=next_idx, stat_result=stat_before)
+            resume = (batch_offset, next_idx)
+            # Size -1 marks the file as unfinished: a run that ends between two
+            # batches is continued by the next one, not taken for complete.
+            _update_file_meta(
+                conn, path, batch_offset, source=source, next_message_index=next_idx,
+                stat_result=SimpleNamespace(st_size=-1, st_mtime=stat_before.st_mtime),
+            )
         conn.commit()
-        indexed_any = True
 
-    if not indexed_any:
-        _update_file_meta(conn, path, offset, source=source, next_message_index=start_message_index, stat_result=stat_before)
-        conn.commit()
+    _update_file_meta(conn, path, resume[0], source=source, next_message_index=resume[1], stat_result=stat_before)
+    conn.commit()
 
 def _upsert_chunk(conn, chunk: dict, embedding):
     vec_bytes = serialize_f32(embedding.tolist())
@@ -330,6 +354,107 @@ def _update_file_meta(conn, path: str, completed_offset: int = None,
         (path, offset, stat.st_mtime, stat.st_size, source, next_message_index),
     )
 
+def session_id_of(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+# Beyond any file size, so check_needs_reindex takes the file for truncated and
+# reads it from the start. The row itself stays: gc_orphans finds a vanished
+# file through it.
+_REREAD_OFFSET = 2**62
+
+
+def _force_reread(conn, path: str):
+    conn.execute(
+        "UPDATE indexed_files SET last_offset = ? WHERE path = ?",
+        (_REREAD_OFFSET, path),
+    )
+
+
+def requeue_empty_files(conn, source: str, revision: int) -> int:
+    """Re-read files of `source` that an older parser recorded without a chunk.
+
+    Runs once per revision. Marks and stamp share one commit, so an interrupted
+    index run resumes with the files still marked.
+    """
+    key = f"empty_file_revision:{source}"
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    if row and row[0] == str(revision):
+        return 0
+    paths = [
+        path
+        for (path,) in conn.execute(
+            "SELECT path FROM indexed_files WHERE source = ?", (source,)
+        ).fetchall()
+        if not conn.execute(
+            "SELECT 1 FROM chunks WHERE session_id = ? LIMIT 1", (session_id_of(path),)
+        ).fetchone()
+    ]
+    for path in paths:
+        _force_reread(conn, path)
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, str(revision))
+    )
+    conn.commit()
+    return len(paths)
+
+
+def select_copies(
+    conn, files: list[tuple[str, str, str, str]]
+) -> tuple[list[tuple[str, str, str, str]], list[str]]:
+    """Keep one file per session when several copies of it were discovered.
+
+    Chunks are keyed by session id, so two files of one session would overwrite
+    each other's chunks. A session that moved to another machine is such a
+    case: both homes hold the transcript, and only one of them still grows. The
+    most complete copy wins; among equals the one already indexed, so an unchanged
+    set of copies causes no work.
+
+    The other copies lose their `indexed_files` row. If one of them wins later,
+    it is read from the start instead of resumed on top of foreign chunks.
+
+    A copy that is indexed but cannot be read right now keeps its place until a
+    readable one is larger than what was indexed. Returns the selected files and
+    the paths of such unreadable copies.
+    """
+    groups: dict[tuple[str, str], list] = {}
+    for file in files:
+        groups.setdefault((file[2], session_id_of(file[0])), []).append(file)
+
+    selected = []
+    unreadable = []
+    for copies in groups.values():
+        if len(copies) == 1:
+            selected.append(copies[0])
+            continue
+        ranked = []
+        for file in copies:
+            size = _completeness(get_parser(file[2]), file[0])
+            row = conn.execute(
+                "SELECT last_size FROM indexed_files WHERE path = ?", (file[0],)
+            ).fetchone()
+            ranked.append((size, row is not None, file, row))
+        # Stable sort: discovery order decides between otherwise equal copies.
+        ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
+        size, _, winner, winner_row = ranked[0]
+        lost = [r for r in ranked if r[0] < 0 and r[3] is not None]
+        unreadable.extend(r[2][0] for r in lost)
+        # How much the index holds is known in bytes only. A source that counts
+        # otherwise keeps the indexed copy until it is readable or gone.
+        in_bytes = not hasattr(get_parser(winner[2]), "completeness")
+        if any(not in_bytes or size <= r[3][0] for r in lost):
+            continue
+        selected.append(winner)
+        losers = [r for r in ranked[1:] if r[3] is not None]
+        for _, _, file, _ in losers:
+            conn.execute("DELETE FROM indexed_files WHERE path = ?", (file[0],))
+        # The chunks may stem from any copy that had a row.
+        if winner_row and any(r[3][0] != winner_row[0] for r in losers):
+            _force_reread(conn, winner[0])
+    conn.commit()
+    return selected, unreadable
+
+
 def gc_orphans(conn, known_paths: set[str], sources: list[str] = None):
     """Remove index entries for files that no longer exist on disk.
 
@@ -344,10 +469,13 @@ def gc_orphans(conn, known_paths: set[str], sources: list[str] = None):
             f"SELECT path FROM indexed_files WHERE source IN ({placeholders})",
             sources,
         ).fetchall()
+    known_sessions = {session_id_of(path) for path in known_paths}
     for (path,) in indexed:
         if path not in known_paths:
-            session_id = os.path.splitext(os.path.basename(path))[0]
-            _delete_file_chunks(conn, session_id)
+            session_id = session_id_of(path)
+            # Another copy of the session may be left; its chunks stay.
+            if session_id not in known_sessions:
+                _delete_file_chunks(conn, session_id)
             conn.execute("DELETE FROM indexed_files WHERE path = ?", (path,))
             print(f"[deja] gc: removed orphan {path}", file=sys.stderr)
     conn.commit()

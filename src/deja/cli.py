@@ -15,9 +15,15 @@ from deja.db import (
     stale_identity,
     SCHEMA_VERSION,
 )
-from deja.indexer import get_embedding_model, index_file, gc_orphans
+from deja.indexer import (
+    gc_orphans,
+    get_embedding_model,
+    index_file,
+    requeue_empty_files,
+    select_copies,
+)
 from deja.config import get_index_dir, get_index_path
-from deja.parsers.registry import all_sources, get_parser
+from deja.parsers.registry import EMPTY_FILE_REVISIONS, all_sources, get_parser
 
 def _require_current_schema(conn):
     """Exit with an actionable message instead of a column-missing traceback."""
@@ -74,6 +80,17 @@ def _collect_files(sources: list[str]) -> list[tuple[str, str, str, str]]:
     return results
 
 
+def _is_gone(path: str) -> bool:
+    """Deleted, as opposed to out of reach for now."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def cmd_index(args):
     lock_fd = _acquire_lock()
     try:
@@ -110,18 +127,39 @@ def cmd_index(args):
         sources = all_sources() if args.source == "all" else [args.source]
         print(f"[deja] sources: {', '.join(sources)}", file=sys.stderr)
 
+        for src in sources:
+            if src in EMPTY_FILE_REVISIONS:
+                count = requeue_empty_files(conn, src, EMPTY_FILE_REVISIONS[src])
+                if count:
+                    print(
+                        f"[deja] {src}: reading {count} file(s) without chunks again",
+                        file=sys.stderr,
+                    )
+
         print("[deja] loading embedding model...", file=sys.stderr)
         model = get_embedding_model()
 
-        files = _collect_files(sources)
-        print(f"[deja] found {len(files)} JSONL files", file=sys.stderr)
+        discovered = _collect_files(sources)
+        files, unreadable = select_copies(conn, discovered)
+        copies = len(discovered) - len(files)
+        suffix = f", {copies} further copies of the same sessions" if copies else ""
+        print(f"[deja] found {len(files)} JSONL files{suffix}", file=sys.stderr)
 
-        known_paths = set()
-        skipped = 0
+        # Everything discovered, not only what gets indexed below: a further copy
+        # is no orphan, and a file skipped as unreadable keeps the chunks it
+        # already has -- unreadable now is not the same as gone.
+        known_paths = {path for path, *_ in discovered}
+        # Nor is a file that still exists but was not looked for, because this
+        # run has another DEJA_EXTRA_HOMES than the one that indexed it.
+        known_paths.update(
+            path
+            for (path,) in conn.execute("SELECT path FROM indexed_files").fetchall()
+            if path not in known_paths and not _is_gone(path)
+        )
+        skipped = len(unreadable)
+        for path in unreadable:
+            print(f"[deja] skipped unreadable copy {path}", file=sys.stderr)
         for i, (path, project, src, kind) in enumerate(files):
-            # Added before indexing, so a file skipped below keeps the chunks it
-            # already has: unreadable now is not the same as gone.
-            known_paths.add(path)
             label = src if kind == "main" else f"{src}/{kind}"
             print(
                 f"[deja] [{i+1}/{len(files)}] [{label}] {os.path.basename(path)}",
@@ -129,7 +167,9 @@ def cmd_index(args):
             )
             try:
                 index_file(conn, model, path, project, source=src, kind=kind)
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
+                # Undo what the file's current batch already deleted.
+                conn.rollback()
                 # One unreadable transcript (a dangling symlink, a file deleted
                 # between discovery and here) must not end the run: everything
                 # discovered after it would never be indexed, every run, until

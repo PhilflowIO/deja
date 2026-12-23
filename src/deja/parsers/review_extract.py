@@ -27,7 +27,7 @@ import re
 import sys
 from typing import Generator, Iterator
 
-from deja.config import CLAUDE_PROJECTS_DIR, REVIEW_SESSIONS_DIR
+from deja.config import CLAUDE_PROJECTS_DIR, REVIEW_SESSIONS_DIR, session_roots
 from deja.secrets import redact_turn
 
 SOURCE = "review-extract"
@@ -81,12 +81,15 @@ def _read_header(path: str) -> tuple[str, str]:
 
 def discover() -> Iterator[tuple[str, str, str]]:
     """Yield (path, project_path, kind) for every extract in ~/.claude/reviews/sessions."""
-    if not os.path.isdir(REVIEW_SESSIONS_DIR):
-        return
-
-    for path in sorted(glob.glob(os.path.join(REVIEW_SESSIONS_DIR, "*.md"))):
-        _, project_path = _read_header(path)
-        yield path, project_path, "main"
+    for root in session_roots(REVIEW_SESSIONS_DIR, ".claude", "reviews", "sessions"):
+        for path in sorted(glob.glob(os.path.join(root, "*.md"))):
+            try:
+                _, project_path = _read_header(path)
+            except (OSError, UnicodeError):
+                # Still reported, so that the index run counts it as unreadable
+                # instead of ending here or taking it for deleted.
+                project_path = "unknown"
+            yield path, project_path, "main"
 
 
 def _byte_offsets(lines: list[str]) -> list[int]:

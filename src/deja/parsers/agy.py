@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from typing import Generator, Iterator
 
 from deja import config
-from deja.secrets import redact_turn
+from deja.secrets import redact, redact_turn
 
 SOURCE = "agy"
 TOOL_RESULT_MAX = 2000
@@ -214,14 +214,14 @@ def _workspace(meta: dict) -> tuple[str, str | None]:
 
 
 def discover() -> Iterator[tuple[str, str, str]]:
-    root = config.AGY_CONVERSATIONS_DIR
-    if not os.path.isdir(root):
-        return
-    for path in sorted(glob.iglob(os.path.join(root, "*.db"))):
-        meta = _read_metadata(path)
-        cwd, _ = _workspace(meta)
-        kind = "subagent" if _str(meta, F_TRAJ_PARENT) else "main"
-        yield path, cwd, kind
+    for root in config.session_roots(
+        config.AGY_CONVERSATIONS_DIR, ".gemini", "antigravity-cli", "conversations"
+    ):
+        for path in sorted(glob.iglob(os.path.join(root, "*.db"))):
+            meta = _read_metadata(path)
+            cwd, _ = _workspace(meta)
+            kind = "subagent" if _str(meta, F_TRAJ_PARENT) else "main"
+            yield path, cwd, kind
 
 
 def parent_session_id(path: str) -> str | None:
@@ -233,17 +233,32 @@ def file_stat(path: str):
 
     agy runs its databases in WAL mode: new steps land in `<id>.db-wal` and
     reach `<id>.db` only at a checkpoint, so the database file alone can sit
-    unchanged for a whole session.
+    unchanged for a whole session. An empty log holds nothing: every process
+    that opens the database creates one anew, and counting its timestamp made
+    each index run read all conversations again.
     """
     st = os.stat(path)
     size, mtime = st.st_size, st.st_mtime
     try:
         wal = os.stat(path + "-wal")
-        size += wal.st_size
-        mtime = max(mtime, wal.st_mtime)
+        if wal.st_size:
+            size += wal.st_size
+            mtime = max(mtime, wal.st_mtime)
     except OSError:
         pass
     return SimpleNamespace(st_size=size, st_mtime=mtime)
+
+
+def completeness(path: str) -> int:
+    """Number of steps. The files' size shrinks and grows with checkpoints."""
+    try:
+        conn = _connect(path)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return -1
 
 
 def _user_text(step: dict) -> str:
@@ -267,7 +282,7 @@ def _system_text(step: dict) -> str:
 def _format_tool_call(call: dict) -> str:
     name = _str(call, F_CALL_NAME) or "tool"
     args = _str(call, F_CALL_ARGS)
-    return f"[Tool: {name}] {args[:TOOL_ARGS_MAX]}"
+    return f"[Tool: {name}] {redact(args)[:TOOL_ARGS_MAX]}"
 
 
 def _tool_result(step: dict) -> str:

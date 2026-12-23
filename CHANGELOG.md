@@ -16,8 +16,31 @@
   uses it to count the SQLite write-ahead log, where new steps sit until a
   checkpoint.
 
+- **Sessions from other machines.** `DEJA_EXTRA_HOMES` names further home
+  directories to search, for example mirrors (`/data/mirror/servers/*`, several
+  patterns separated by `:`). Every source is looked up in each of them. A
+  session present in several places is indexed once, from its most complete copy, and
+  keeps its chunks when another copy disappears. Set the variable for every
+  `deja index` run on that index, hooks included: a run without it reads such a
+  session from the copy it can see.
+
 ### Fixes
 
+- **Codex sub-agent rollouts are indexed (#16).** Newer Codex versions hand a
+  sub-agent its task as an `agent_message`, not as a user message, and the
+  parser skipped everything until it saw a user message. A task now opens a
+  turn, and work without any request before it is kept as well. Files that were
+  recorded without a single chunk are read once more on the next `deja index`;
+  the rest of the index stays as it is. The input of custom tool calls is kept.
+- **Antigravity conversations are not re-read on every run.** Opening a
+  database creates an empty write-ahead log with a fresh timestamp, which
+  counted as a change of the whole conversation.
+- **An interrupted run no longer leaves a session cut off.** The first batch of
+  50 turns already recorded the file as complete; the rest was never indexed.
+- **An unreadable file keeps its chunks**, also when it fails after `stat`, and
+  an unreadable review extract no longer ends the run.
+- **Tool arguments are redacted before they are cut to 200 characters.** A
+  token crossing the cut matched no pattern and was stored in part.
 - **`limit` is honoured.** Each search lane stopped at 20 candidates, so
   `limit=100` returned 20-22 results. Lanes now draw as many as were asked
   for, between 100 and 400. Texts are read only for the returned results, so

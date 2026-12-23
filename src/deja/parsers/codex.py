@@ -5,11 +5,16 @@ import sys
 from typing import Generator, Iterator
 
 from deja import config
-from deja.secrets import redact_turn
+from deja.secrets import redact, redact_turn
 
 SOURCE = "codex"
 TOOL_RESULT_MAX = 2000
 TOOL_ARGS_MAX = 200
+NEW_TASK_PREFIX = "Message Type: NEW_TASK"
+TOOL_ITEM_TYPES = (
+    "function_call", "custom_tool_call",
+    "function_call_output", "custom_tool_call_output",
+)
 
 
 def discover() -> Iterator[tuple[str, str, str]]:
@@ -19,16 +24,12 @@ def discover() -> Iterator[tuple[str, str, str]]:
     filesystem tree directly rather than trusting session_index.jsonl,
     which can drift (per clean-my-agent maintainer's note on #8).
     """
-    root = config.CODEX_SESSIONS_DIR
-    if not os.path.isdir(root):
-        return
-
-    pattern = os.path.join(root, "**", "*.jsonl")
-    for path in glob.iglob(pattern, recursive=True):
-        if os.path.basename(path) == "session_index.jsonl":
-            continue
-        cwd = _read_session_cwd(path)
-        yield path, cwd, "main"
+    for root in config.session_roots(config.CODEX_SESSIONS_DIR, ".codex", "sessions"):
+        for path in glob.iglob(os.path.join(root, "**", "*.jsonl"), recursive=True):
+            if os.path.basename(path) == "session_index.jsonl":
+                continue
+            cwd = _read_session_cwd(path)
+            yield path, cwd, "main"
 
 
 def _read_session_cwd(path: str) -> str:
@@ -41,7 +42,7 @@ def _read_session_cwd(path: str) -> str:
         if entry.get("type") != "session_meta":
             return "unknown"
         return entry.get("payload", {}).get("cwd", "unknown") or "unknown"
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return "unknown"
 
 
@@ -58,10 +59,12 @@ def _extract_message_text(payload: dict) -> str:
 
 def _format_tool_call(payload: dict) -> str:
     name = payload.get("name", "tool")
-    args = payload.get("arguments", "")
+    # custom_tool_call carries its arguments as `input`.
+    args = payload.get("arguments") or payload.get("input") or ""
     if isinstance(args, (dict, list)):
         args = json.dumps(args, ensure_ascii=False)
-    return f"[Tool: {name}] {str(args)[:TOOL_ARGS_MAX]}"
+    # Redacted before the cut: half a token matches no pattern any more.
+    return f"[Tool: {name}] {redact(str(args))[:TOOL_ARGS_MAX]}"
 
 
 def _format_tool_output(payload: dict) -> str:
@@ -109,8 +112,14 @@ def parse(
     every function_call / function_call_output up to the next user message.
     This preserves multi-step tool loops (typical of GPT agents) instead of
     discarding all but the first assistant reply.
+
+    A sub-agent's rollout may hold no user message at all: its request arrives
+    as an `agent_message` of type NEW_TASK, which opens a turn like a user
+    message does. Codex encrypts the payload of most agent messages; the
+    readable part still names the task. Work that no request precedes opens a
+    turn without user text. As everywhere, a turn needs an assistant reply.
     """
-    pending_user = None
+    pending_user: str | None = None
     asst_parts: list[str] = []
     tool_parts: list[str] = []
     tool_names: list[str] = []
@@ -152,7 +161,22 @@ def parse(
             role = payload.get("role", "")
             ts = entry.get("timestamp", "")
 
-            if ptype == "message" and role == "user":
+            is_request = (ptype == "message" and role == "user") or (
+                ptype == "agent_message"
+                and _extract_message_text(payload).startswith(NEW_TASK_PREFIX)
+            )
+            if pending_user is None and not is_request and (
+                (ptype == "message" and role == "assistant")
+                or ptype in TOOL_ITEM_TYPES
+            ):
+                pending_user = ""
+                pending_ts = ts
+                turn_start = line_start
+
+            if ptype == "agent_message" and is_request and pending_user and not asst_parts:
+                # The task belongs to the question that is still open.
+                pending_user += "\n\n" + _extract_message_text(payload)
+            elif is_request:
                 if pending_user is not None and asst_parts:
                     yield _build_turn(
                         pending_user, asst_parts, tool_parts, tool_names,
@@ -167,23 +191,17 @@ def parse(
                 turn_start = line_start
 
             elif ptype == "message" and role == "assistant":
-                if pending_user is None:
-                    continue
                 text = _extract_message_text(payload)
                 if text:
                     asst_parts.append(text)
 
             elif ptype in ("function_call", "custom_tool_call"):
-                if pending_user is None:
-                    continue
                 tool_parts.append(_format_tool_call(payload))
                 name = payload.get("name")
                 if name:
                     tool_names.append(name)
 
             elif ptype in ("function_call_output", "custom_tool_call_output"):
-                if pending_user is None:
-                    continue
                 tool_parts.append(_format_tool_output(payload))
 
             # skip everything else: reasoning, web_search_call,

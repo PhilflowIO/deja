@@ -4,7 +4,7 @@ import os
 import sys
 from typing import Generator, Iterator
 
-from deja.config import CLAUDE_PROJECTS_DIR
+from deja.config import CLAUDE_PROJECTS_DIR, session_roots
 from deja.secrets import redact_turn
 
 SOURCE = "claude-code"
@@ -27,18 +27,23 @@ def discover() -> Iterator[tuple[str, str, str]]:
     """
     if not os.path.isdir(CLAUDE_PROJECTS_DIR):
         print(f"[deja] {CLAUDE_PROJECTS_DIR} not found", file=sys.stderr)
-        return
 
-    for project_dir in os.listdir(CLAUDE_PROJECTS_DIR):
-        full_project = os.path.join(CLAUDE_PROJECTS_DIR, project_dir)
-        if not os.path.isdir(full_project):
+    for root in session_roots(CLAUDE_PROJECTS_DIR, ".claude", "projects"):
+        try:
+            project_dirs = os.listdir(root)
+        except OSError as exc:
+            print(f"[deja] cannot list {root}: {exc}", file=sys.stderr)
             continue
-        for jsonl in glob.glob(os.path.join(full_project, "*.jsonl")):
-            yield jsonl, project_dir, KIND_MAIN
-        for jsonl in glob.glob(
-            os.path.join(full_project, "*", SUBAGENT_DIRNAME, "*.jsonl")
-        ):
-            yield jsonl, project_dir, KIND_SUBAGENT
+        for project_dir in project_dirs:
+            full_project = os.path.join(root, project_dir)
+            if not os.path.isdir(full_project):
+                continue
+            for jsonl in glob.glob(os.path.join(full_project, "*.jsonl")):
+                yield jsonl, project_dir, KIND_MAIN
+            for jsonl in glob.glob(
+                os.path.join(full_project, "*", SUBAGENT_DIRNAME, "*.jsonl")
+            ):
+                yield jsonl, project_dir, KIND_SUBAGENT
 
 def parent_session_id(path: str) -> str | None:
     """Session that spawned a sub-agent thread, read from its path.

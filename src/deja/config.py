@@ -1,3 +1,4 @@
+import glob
 import os
 from platformdirs import user_data_dir
 
@@ -10,6 +11,28 @@ AGY_CONVERSATIONS_DIR = os.path.join(
     os.path.expanduser("~"), ".gemini", "antigravity-cli", "conversations"
 )
 REVIEW_SESSIONS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "reviews", "sessions")
+
+
+def session_roots(main_root: str, *relative: str) -> list[str]:
+    """Existing directories that hold one source's sessions.
+
+    `main_root` is the directory below this user's home. DEJA_EXTRA_HOMES adds
+    further home directories, for example mirrors of other machines: glob
+    patterns separated by `os.pathsep`. Each one is searched for the same
+    `relative` path.
+    """
+    roots = [main_root]
+    for pattern in os.environ.get("DEJA_EXTRA_HOMES", "").split(os.pathsep):
+        if pattern:
+            roots.extend(
+                os.path.join(home, *relative) for home in sorted(glob.glob(pattern))
+            )
+    # One entry per real directory: a pattern may also match the main home.
+    unique: dict[str, str] = {}
+    for root in roots:
+        if os.path.isdir(root):
+            unique.setdefault(os.path.realpath(root), root)
+    return list(unique.values())
 
 
 def get_index_dir() -> str:
