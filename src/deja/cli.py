@@ -138,6 +138,13 @@ def cmd_index(args):
         # is no orphan, and a file skipped as unreadable keeps the chunks it
         # already has -- unreadable now is not the same as gone.
         known_paths = {path for path, *_ in discovered}
+        # Nor is a file that still exists but was not looked for, because this
+        # run has another DEJA_EXTRA_HOMES than the one that indexed it.
+        known_paths.update(
+            path
+            for (path,) in conn.execute("SELECT path FROM indexed_files").fetchall()
+            if path not in known_paths and os.path.exists(path)
+        )
         skipped = 0
         for i, (path, project, src, kind) in enumerate(files):
             label = src if kind == "main" else f"{src}/{kind}"
@@ -147,7 +154,9 @@ def cmd_index(args):
             )
             try:
                 index_file(conn, model, path, project, source=src, kind=kind)
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
+                # Undo what the file's current batch already deleted.
+                conn.rollback()
                 # One unreadable transcript (a dangling symlink, a file deleted
                 # between discovery and here) must not end the run: everything
                 # discovered after it would never be indexed, every run, until

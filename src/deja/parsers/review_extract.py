@@ -83,7 +83,12 @@ def discover() -> Iterator[tuple[str, str, str]]:
     """Yield (path, project_path, kind) for every extract in ~/.claude/reviews/sessions."""
     for root in session_roots(REVIEW_SESSIONS_DIR, ".claude", "reviews", "sessions"):
         for path in sorted(glob.glob(os.path.join(root, "*.md"))):
-            _, project_path = _read_header(path)
+            try:
+                _, project_path = _read_header(path)
+            except (OSError, UnicodeError):
+                # Still reported, so that the index run counts it as unreadable
+                # instead of ending here or taking it for deleted.
+                project_path = "unknown"
             yield path, project_path, "main"
 
 

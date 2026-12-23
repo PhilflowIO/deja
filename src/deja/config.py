@@ -27,7 +27,12 @@ def session_roots(main_root: str, *relative: str) -> list[str]:
             roots.extend(
                 os.path.join(home, *relative) for home in sorted(glob.glob(pattern))
             )
-    return [root for root in roots if os.path.isdir(root)]
+    # One entry per real directory: a pattern may also match the main home.
+    unique: dict[str, str] = {}
+    for root in roots:
+        if os.path.isdir(root):
+            unique.setdefault(os.path.realpath(root), root)
+    return list(unique.values())
 
 
 def get_index_dir() -> str:

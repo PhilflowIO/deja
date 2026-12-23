@@ -200,6 +200,29 @@ def test_subagent_rollout_is_redacted(tmp_path):
     assert turns and secret not in json.dumps(turns)
 
 
+def test_secret_across_the_cut_is_redacted(tmp_path):
+    path = str(tmp_path / "s.jsonl")
+    _write_jsonl(path, [
+        _session_meta(), _msg("user", "q"),
+        {"type": "response_item", "payload": {
+            "type": "custom_tool_call", "name": "shell",
+            "input": "x" * 159 + " ghp_" + "a1B2" * 9}},
+        _msg("assistant", "a"),
+    ])
+    turn, = codex.parse(path)
+    assert "ghp_" not in turn["tool_result_text"]
+
+
+def test_task_after_an_open_question_keeps_the_question(tmp_path):
+    path = str(tmp_path / "s.jsonl")
+    _write_jsonl(path, [
+        _session_meta(), _msg("user", "build a shed"), _agent_message("NEW_TASK"),
+        _msg("assistant", "done"),
+    ])
+    turn, = codex.parse(path)
+    assert "build a shed" in turn["user_text"] and "/root/build_shed" in turn["user_text"]
+
+
 def test_custom_tool_input_is_kept(tmp_path):
     path = str(tmp_path / "s.jsonl")
     _write_jsonl(path, [

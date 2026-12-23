@@ -24,6 +24,22 @@ def file_stat(parser, path: str):
     return lookup(path) if lookup else os.stat(path)
 
 
+def completeness(parser, path: str) -> int:
+    """How much of a session this copy holds; -1 if it cannot be read.
+
+    Decides between several copies of one session. Transcripts are append-only,
+    so their size tells. A source whose file size does not grow with its
+    content defines `completeness` itself.
+    """
+    if not os.access(path, os.R_OK):
+        return -1
+    lookup = getattr(parser, "completeness", None)
+    try:
+        return lookup(path) if lookup else os.stat(path).st_size
+    except OSError:
+        return -1
+
+
 class Parser(Protocol):
     """Source-specific session parser.
 

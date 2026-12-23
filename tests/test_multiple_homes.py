@@ -179,3 +179,93 @@ def test_files_an_older_parser_left_empty_are_read_once_more(homes, capsys):
 
     _index()
     assert "without chunks again" not in capsys.readouterr().err
+
+
+def _embeds(monkeypatch):
+    """Count embedded texts of the runs that follow."""
+    seen = []
+    model = cli.get_embedding_model()
+
+    class Counting:
+        def embed(self, texts):
+            texts = list(texts)
+            seen.extend(texts)
+            return model.embed(texts)
+
+    monkeypatch.setattr(cli, "get_embedding_model", Counting)
+    return seen
+
+
+def test_pattern_that_matches_the_main_home_causes_no_work(homes, monkeypatch):
+    _claude(homes / "main", "once", "alpha")
+    monkeypatch.setenv("DEJA_EXTRA_HOMES", f"{homes}/*{os.pathsep}{homes}/ma*")
+    _index()
+    seen = _embeds(monkeypatch)
+    _index()
+    assert seen == [] and _answers("once") == ["alpha"]
+
+
+def test_unreadable_larger_copy_does_not_win(homes, monkeypatch):
+    _claude(homes / "main", "moved", "alpha")
+    _index()
+    server = _claude(homes / "servers/one", "moved", "alpha", "beta")
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: str(p) != str(server) and access(p, mode))
+    _index()
+    assert _answers("moved") == ["alpha"]
+
+
+def test_file_that_fails_after_stat_keeps_its_chunks(homes, monkeypatch):
+    path = _claude(homes / "main", "grown", "alpha")
+    _index()
+    path.write_text("")  # smaller: the next run reads it from the start
+    with monkeypatch.context() as m:
+        def refuse(*args, **kwargs):
+            raise PermissionError(13, "denied", str(path))
+            yield
+        m.setattr(claude_code, "parse", refuse)
+        _index()
+    assert _answers("grown") == ["alpha"]
+
+
+def test_run_killed_between_batches_is_continued(homes, monkeypatch):
+    answers = [f"answer {i}" for i in range(120)]
+    _claude(homes / "main", "long", *answers)
+    parse = claude_code.parse
+
+    def killed(path, **kwargs):
+        for turn in parse(path, **kwargs):
+            if turn["message_index"] == 60:
+                raise KeyboardInterrupt
+            yield turn
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_code, "parse", killed)
+        with pytest.raises(KeyboardInterrupt):
+            _index()
+    assert len(_answers("long")) == 50
+    seen = _embeds(monkeypatch)
+    _index()
+    assert _answers("long") == answers
+    assert len(seen) == 70
+
+
+def test_run_without_the_extra_homes_keeps_their_sessions(homes, monkeypatch):
+    path = _claude(homes / "servers/one", "far", "alpha")
+    _index()
+    monkeypatch.delenv("DEJA_EXTRA_HOMES")
+    _index()
+    assert _answers("far") == ["alpha"]
+    path.unlink()
+    _index()
+    assert _answers("far") == []
+
+
+def test_unreadable_extract_does_not_end_the_run(homes, capsys):
+    _claude(homes / "main", "fine", "alpha")
+    extracts = homes / "servers/one/.claude/reviews/sessions"
+    extracts.mkdir(parents=True)
+    (extracts / "gone.md").symlink_to("/nonexistent/gone.md")
+    _index()
+    assert _answers("fine") == ["alpha"]
+    assert "1 unreadable file(s) skipped" in capsys.readouterr().err

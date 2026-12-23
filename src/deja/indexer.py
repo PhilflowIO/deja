@@ -1,9 +1,11 @@
 import os
 import sys
 from itertools import islice
+from types import SimpleNamespace
 from fastembed import TextEmbedding
 from fastembed.text.text_embedding import PoolingType, ModelSource
 from deja.db import coarse_code_sql, serialize_f32, EMBEDDING_DIM, EMBEDDING_MODEL
+from deja.parsers.base import completeness as _completeness
 from deja.parsers.base import file_stat as _file_stat
 from deja.parsers.base import parent_session_id as _parent_session_id
 from deja.parsers.registry import get_parser
@@ -223,7 +225,7 @@ def index_file(
 
     parent_id = _parent_session_id(parser, path)
     turns_gen = parser.parse(path, offset=offset, start_message_index=start_message_index)
-    indexed_any = False
+    resume = (offset, start_message_index)
 
     for batch_turns in _iter_batches(turns_gen, TURNS_PER_BATCH):
         chunks = []
@@ -259,13 +261,17 @@ def index_file(
         batch_offset = last.get("completed_offset", None)
         next_idx = last["message_index"] if last.get("provisional") else last["message_index"] + 1
         if batch_offset is not None:
-            _update_file_meta(conn, path, batch_offset, source=source, next_message_index=next_idx, stat_result=stat_before)
+            resume = (batch_offset, next_idx)
+            # Size -1 marks the file as unfinished: a run that ends between two
+            # batches is continued by the next one, not taken for complete.
+            _update_file_meta(
+                conn, path, batch_offset, source=source, next_message_index=next_idx,
+                stat_result=SimpleNamespace(st_size=-1, st_mtime=stat_before.st_mtime),
+            )
         conn.commit()
-        indexed_any = True
 
-    if not indexed_any:
-        _update_file_meta(conn, path, offset, source=source, next_message_index=start_message_index, stat_result=stat_before)
-        conn.commit()
+    _update_file_meta(conn, path, resume[0], source=source, next_message_index=resume[1], stat_result=stat_before)
+    conn.commit()
 
 def _upsert_chunk(conn, chunk: dict, embedding):
     vec_bytes = serialize_f32(embedding.tolist())
@@ -381,7 +387,7 @@ def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[st
     Chunks are keyed by session id, so two files of one session would overwrite
     each other's chunks. A session that moved to another machine is such a
     case: both homes hold the transcript, and only one of them still grows. The
-    largest copy wins; among equals the one already indexed, so an unchanged
+    most complete copy wins; among equals the one already indexed, so an unchanged
     set of copies causes no work.
 
     The other copies lose their `indexed_files` row. If one of them wins later,
@@ -398,10 +404,7 @@ def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[st
             continue
         ranked = []
         for file in copies:
-            try:
-                size = _file_stat(get_parser(file[2]), file[0]).st_size
-            except OSError:
-                size = -1
+            size = _completeness(get_parser(file[2]), file[0])
             row = conn.execute(
                 "SELECT last_size FROM indexed_files WHERE path = ?", (file[0],)
             ).fetchone()

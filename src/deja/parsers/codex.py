@@ -5,7 +5,7 @@ import sys
 from typing import Generator, Iterator
 
 from deja import config
-from deja.secrets import redact_turn
+from deja.secrets import redact, redact_turn
 
 SOURCE = "codex"
 TOOL_RESULT_MAX = 2000
@@ -63,7 +63,8 @@ def _format_tool_call(payload: dict) -> str:
     args = payload.get("arguments") or payload.get("input") or ""
     if isinstance(args, (dict, list)):
         args = json.dumps(args, ensure_ascii=False)
-    return f"[Tool: {name}] {str(args)[:TOOL_ARGS_MAX]}"
+    # Redacted before the cut: half a token matches no pattern any more.
+    return f"[Tool: {name}] {redact(str(args))[:TOOL_ARGS_MAX]}"
 
 
 def _format_tool_output(payload: dict) -> str:
@@ -116,7 +117,7 @@ def parse(
     as an `agent_message` of type NEW_TASK, which opens a turn like a user
     message does. Codex encrypts the payload of most agent messages; the
     readable part still names the task. Work that no request precedes opens a
-    turn without user text, so a rollout is never dropped as a whole.
+    turn without user text. As everywhere, a turn needs an assistant reply.
     """
     pending_user: str | None = None
     asst_parts: list[str] = []
@@ -172,7 +173,10 @@ def parse(
                 pending_ts = ts
                 turn_start = line_start
 
-            if is_request:
+            if ptype == "agent_message" and is_request and pending_user and not asst_parts:
+                # The task belongs to the question that is still open.
+                pending_user += "\n\n" + _extract_message_text(payload)
+            elif is_request:
                 if pending_user is not None and asst_parts:
                     yield _build_turn(
                         pending_user, asst_parts, tool_parts, tool_names,
