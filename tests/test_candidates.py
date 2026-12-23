@@ -173,6 +173,16 @@ def test_a_partial_match_weighs_less_than_a_full_one(chatter):
     assert full["coverage"] == 1.0 and 0 < partial["coverage"] < 1
 
 
+def test_a_partial_match_only_the_text_lane_knows_reaches_the_caller(chatter):
+    """The vector lane fills every place; the hit must still get one, but not the first ten."""
+    for n in range(150):
+        add(chatter, f"filler {n}", 0.9 - n / 1000)
+    add(chatter, "granite is in the cellar")
+    question = "where was all that granite put after winter storage rearranging"
+    found = texts(hybrid_search(chatter, StubModel(), question, limit=100))
+    assert "granite is in the cellar" in found[10:]
+
+
 def test_partial_matches_leave_out_subagents(chatter):
     add(chatter, "granite in the main thread")
     add(chatter, "granite in a sub-agent", kind="subagent")

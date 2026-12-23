@@ -108,6 +108,10 @@ MATCH_BUDGET = 100_000
 MAX_TERMS = 8
 # Partial matches are picked by bm25, then ordered by coverage.
 PARTIAL_OVERSAMPLE = 3
+# In the merge a partial match weighs from this up to 1, by coverage. Lower, and
+# a chunk only this lane knows loses to every vector candidate; higher, and a
+# single shared word pushes into a default search of ten.
+PARTIAL_FLOOR = 0.5
 # The tokenizer keeps these inside words, so "server." is not "server".
 _EDGE_CHARS = "-._/:"
 _PREFIX_MIN_LENGTH = 4
@@ -143,13 +147,13 @@ def _informative_words(conn, query: str) -> dict[str, float]:
         ).fetchone()[0]
         if rows <= ceiling:
             counts[word] = rows
-    weights, spent = {}, 0
-    for word, rows in sorted(counts.items(), key=lambda item: item[1]):
-        spent += rows
-        if len(weights) == MAX_TERMS or (weights and spent > MATCH_BUDGET):
-            break
-        weights[word] = math.log(1 + (total + 1) / (rows + 1))
-    return weights
+    present = sorted((w for w in counts if counts[w]), key=counts.get)[:MAX_TERMS]
+    while len(present) > 1 and sum(counts[w] for w in present) > MATCH_BUDGET:
+        present.pop()
+    if not present:
+        return {}
+    absent = [w for w in counts if not counts[w]]
+    return {w: math.log(1 + (total + 1) / (counts[w] + 1)) for w in present + absent}
 
 
 def _match_ids(conn, expression: str, k: int, exclude_kind: str = None) -> list[tuple]:
@@ -224,7 +228,7 @@ def _rrf_merge(vec_results: list, fts_results: list, k: int = 60) -> list[dict]:
 
     for rank, item in enumerate(fts_results):
         doc_id = item["id"]
-        weight = item.get("coverage", 1.0)
+        weight = PARTIAL_FLOOR + (1 - PARTIAL_FLOOR) * item.get("coverage", 1.0)
         scores[doc_id] = scores.get(doc_id, 0) + weight / (k + rank + 1)
         if doc_id not in items:
             items[doc_id] = item
