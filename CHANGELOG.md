@@ -41,6 +41,12 @@
   an unreadable review extract no longer ends the run.
 - **Tool arguments are redacted before they are cut to 200 characters.** A
   token crossing the cut matched no pattern and was stored in part.
+- **Filters narrow the search, not its result.** Project, source, branch and
+  date filters were applied to the 100 best chunks of the whole index, so a
+  search within one day returned 0-2 results on 200k generated chunks. Both
+  lanes now search inside the filter. Measured there with words that occur
+  often, a search within one day is faster than one without a filter; a broad
+  filter (`source=claude-code` plus a start date) takes up to twice as long.
 - **`limit` is honoured.** Each search lane stopped at 20 candidates, so
   `limit=100` returned 20-22 results. Lanes now draw as many as were asked
   for, between 100 and 400. Texts are read only for the returned results, so
