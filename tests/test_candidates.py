@@ -148,6 +148,7 @@ def test_the_rarer_word_counts_more(chatter):
     ("why did the Rechnung matter to us", "alle Rechnungen liegen im Keller"),
     ("why did the invoices. matter to us", "we lost the invoices."),
     ("what about tor? and the rest", "we chose tor."),
+    ("where are the Rechnungen kept", "die Rechnung liegt im Keller"),
 ])
 def test_inflection_and_punctuation_do_not_hide_a_word(chatter, query, text):
     add(chatter, text)
@@ -192,3 +193,8 @@ def test_partial_matches_leave_out_subagents(chatter):
 @pytest.mark.parametrize("query", ["", "???", '"', "NEAR(", "AND OR NOT", "a* ^b col:x", "- . :"])
 def test_odd_queries_do_not_fail(chatter, query):
     hybrid_search(chatter, StubModel(), query, limit=5)
+
+
+def test_a_word_is_not_taken_for_a_longer_one(chatter):
+    add(chatter, "portfolio review")
+    assert lane(chatter, "port") == []

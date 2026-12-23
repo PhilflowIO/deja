@@ -114,7 +114,11 @@ PARTIAL_OVERSAMPLE = 3
 PARTIAL_FLOOR = 0.5
 # The tokenizer keeps these inside words, so "server." is not "server".
 _EDGE_CHARS = "-._/:"
-_PREFIX_MIN_LENGTH = 4
+# Inflections tried for each word, German and English. A prefix match would
+# need no list, but it reads every word sharing the prefix, a cost that grows
+# with the index, and it takes "portfolio" for "port".
+_ENDINGS = ("ern", "en", "er", "es", "em", "e", "n", "s")
+_STEM_MIN_LENGTH = 4
 
 
 def _query_words(query: str) -> list[str]:
@@ -125,9 +129,12 @@ def _query_words(query: str) -> list[str]:
 
 def _word_match(word: str) -> str:
     """FTS5 expression for a word, its inflections and trailing punctuation."""
-    if len(word) >= _PREFIX_MIN_LENGTH:
-        return f'"{word}"*'
-    return f'("{word}" OR "{word}." OR "{word}:")'
+    forms = [word]
+    if len(word) >= _STEM_MIN_LENGTH:
+        ending = next((e for e in _ENDINGS if word.endswith(e) and len(word) - len(e) >= _STEM_MIN_LENGTH), "")
+        stems = dict.fromkeys((word, word[:len(word) - len(ending)]))
+        forms += [stem + e for stem in stems for e in ("", *_ENDINGS)]
+    return "(" + " OR ".join(f'"{f}{mark}"' for f in dict.fromkeys(forms) for mark in ("", ".", ":")) + ")"
 
 
 def _informative_words(conn, query: str) -> dict[str, float]:
