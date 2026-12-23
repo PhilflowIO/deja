@@ -294,6 +294,20 @@ def test_longer_copy_out_of_reach_keeps_its_chunks(homes, monkeypatch):
     assert _answers("both") == ["alpha", "beta"]
 
 
+def test_readable_copy_that_outgrows_an_unreadable_one_wins(homes, monkeypatch, capsys):
+    server = _claude(homes / "servers/one", "both", "alpha", "beta")
+    _claude(homes / "main", "both", "alpha")
+    _index()
+    capsys.readouterr()
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: str(p) != str(server) and access(p, mode))
+    _index()
+    assert "1 unreadable file(s) skipped" in capsys.readouterr().err
+    _claude(homes / "main", "both", "alpha", "gamma", "delta")
+    _index()
+    assert _answers("both") == ["alpha", "gamma", "delta"]
+
+
 def test_unlistable_home_neither_ends_the_run_nor_loses_sessions(homes, monkeypatch):
     server = _claude(homes / "servers/one", "far", "alpha")
     _index()

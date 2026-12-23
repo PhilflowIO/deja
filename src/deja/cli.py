@@ -140,7 +140,7 @@ def cmd_index(args):
         model = get_embedding_model()
 
         discovered = _collect_files(sources)
-        files = select_copies(conn, discovered)
+        files, unreadable = select_copies(conn, discovered)
         copies = len(discovered) - len(files)
         suffix = f", {copies} further copies of the same sessions" if copies else ""
         print(f"[deja] found {len(files)} JSONL files{suffix}", file=sys.stderr)
@@ -156,7 +156,9 @@ def cmd_index(args):
             for (path,) in conn.execute("SELECT path FROM indexed_files").fetchall()
             if path not in known_paths and not _is_gone(path)
         )
-        skipped = 0
+        skipped = len(unreadable)
+        for path in unreadable:
+            print(f"[deja] skipped unreadable copy {path}", file=sys.stderr)
         for i, (path, project, src, kind) in enumerate(files):
             label = src if kind == "main" else f"{src}/{kind}"
             print(

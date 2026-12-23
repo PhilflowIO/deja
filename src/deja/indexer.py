@@ -399,7 +399,9 @@ def requeue_empty_files(conn, source: str, revision: int) -> int:
     return len(paths)
 
 
-def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[str, str, str, str]]:
+def select_copies(
+    conn, files: list[tuple[str, str, str, str]]
+) -> tuple[list[tuple[str, str, str, str]], list[str]]:
     """Keep one file per session when several copies of it were discovered.
 
     Chunks are keyed by session id, so two files of one session would overwrite
@@ -410,12 +412,17 @@ def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[st
 
     The other copies lose their `indexed_files` row. If one of them wins later,
     it is read from the start instead of resumed on top of foreign chunks.
+
+    A copy that is indexed but cannot be read right now keeps its place until a
+    readable one holds more than the index does. Returns the selected files and
+    the paths of such unreadable copies.
     """
     groups: dict[tuple[str, str], list] = {}
     for file in files:
         groups.setdefault((file[2], session_id_of(file[0])), []).append(file)
 
     selected = []
+    unreadable = []
     for copies in groups.values():
         if len(copies) == 1:
             selected.append(copies[0])
@@ -424,14 +431,20 @@ def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[st
         for file in copies:
             size = _completeness(get_parser(file[2]), file[0])
             row = conn.execute(
-                "SELECT last_size FROM indexed_files WHERE path = ?", (file[0],)
+                "SELECT last_size, last_offset FROM indexed_files WHERE path = ?",
+                (file[0],),
             ).fetchone()
             ranked.append((size, row is not None, file, row))
         # Stable sort: discovery order decides between otherwise equal copies.
         ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
         size, _, winner, winner_row = ranked[0]
-        if any(r[0] < 0 and r[3] is not None for r in ranked):
-            continue  # indexed and unreadable right now: leave the session as it is
+        lost = [r for r in ranked if r[0] < 0 and r[3] is not None]
+        unreadable.extend(r[2][0] for r in lost)
+        # In the unit of `completeness`: bytes, or whatever the source counts,
+        # which is then also the unit of its offsets.
+        unit = 1 if hasattr(get_parser(winner[2]), "completeness") else 0
+        if any(size <= r[3][unit] for r in lost):
+            continue
         selected.append(winner)
         losers = [r for r in ranked[1:] if r[3] is not None]
         for _, _, file, _ in losers:
@@ -440,7 +453,7 @@ def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[st
         if winner_row and any(r[3][0] != winner_row[0] for r in losers):
             _force_reread(conn, winner[0])
     conn.commit()
-    return selected
+    return selected, unreadable
 
 
 def gc_orphans(conn, known_paths: set[str], sources: list[str] = None):
