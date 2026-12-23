@@ -15,11 +15,22 @@ def fts5_escape(query: str) -> str:
     escaped = ['"' + t.replace('"', '""') + '"' for t in tokens]
     return " AND ".join(escaped)
 
+# How many candidates each lane contributes. The caller's limit decides, never
+# less than CANDIDATES_MIN: with 20 per lane a caller asking for 100 results
+# got 20-22, and most of what it was looking for sat just below the cut. The
+# ceiling bounds the work one call can ask for.
+CANDIDATES_MIN = 100
+CANDIDATES_MAX = 400
+
 # multilingual-e5 is trained with "query: " / "passage: " in front of its
 # input and loses accuracy without. The chunks in existing indexes were
 # embedded without "passage: "; adding it means re-embedding all of them, so
 # only the query side is prefixed here.
 QUERY_PREFIX = "query: "
+
+
+def candidate_count(limit: int) -> int:
+    return min(max(limit, CANDIDATES_MIN), CANDIDATES_MAX)
 
 
 # Coarse-to-fine vector search (#11). A KNN over the float vectors reads
@@ -33,10 +44,13 @@ QUERY_PREFIX = "query: "
 # the exact float search: int8 0.98 from a pool of 100. 1-bit codes are not
 # an option for multilingual-e5-small, whose embeddings share one dominant
 # direction (mean norm 0.93): 0.15 from a pool of 1000, 0.80 mean-centered.
-RESCORE_FACTOR = 5
+#
+# Rescoring is the expensive half: vec0 stores vectors in blobs of 1.5 MB and
+# walks the blob for every single lookup, close to a millisecond warm and up
+# to 1.5 MB of reads cold. So the pool is the candidate count itself, not a
+# multiple of it: beyond the first hundred, losing a neighbour at the very end
+# of the list changes nothing, and a default search costs what it did before.
 RESCORE_MIN = 100
-# vec0 refuses k above 4096.
-RESCORE_MAX = 4096
 
 _COARSE_SQL = """
     SELECT rowid
@@ -53,13 +67,7 @@ _RESCORE_SQL = """
         FROM json_each(?) j
         JOIN chunks_vec v ON v.rowid = j.value
     )
-    SELECT c.id, c.session_id, c.message_index, c.timestamp,
-           c.project_path, c.chunk_text, c.tool_result_text,
-           e.distance
-    FROM exact e
-    JOIN chunks c ON c.id = e.id
-    ORDER BY e.distance
-    LIMIT ?
+    SELECT id, distance FROM exact ORDER BY distance LIMIT ?
 """
 
 
@@ -68,7 +76,7 @@ def _vector_search(
 ) -> list[dict]:
     query_embedding = list(model.embed([QUERY_PREFIX + query]))[0]
     blob = serialize_f32(query_embedding.tolist())
-    pool = min(max(k * RESCORE_FACTOR, RESCORE_MIN), RESCORE_MAX)
+    pool = max(k, RESCORE_MIN)
 
     coarse_sql = _COARSE_SQL.format(
         code=coarse_code_sql("?"),
@@ -81,44 +89,38 @@ def _vector_search(
 
     rows = conn.execute(_RESCORE_SQL, [blob, json.dumps(candidates), k]).fetchall()
 
-    return [
-        {
-            "id": r[0], "session_id": r[1], "message_index": r[2],
-            "timestamp": r[3], "project_path": r[4], "chunk_text": r[5],
-            "tool_result_text": r[6], "distance": r[7],
-        }
-        for r in rows
-    ]
+    return [{"id": r[0], "distance": r[1]} for r in rows]
+
+
+def _match_ids(conn, expression: str, k: int, exclude_kind: str = None) -> list[tuple]:
+    # Answered from the index alone. In the row itself `kind` sits behind both
+    # texts, so reading it there means loading them for every matching row.
+    kind_clause = """AND NOT EXISTS (
+            SELECT 1 FROM chunks c INDEXED BY idx_chunks_kind
+            WHERE c.kind = ? AND c.id = f.rowid)""" if exclude_kind else ""
+    params = [expression, exclude_kind, k] if exclude_kind else [expression, k]
+    return conn.execute(
+        f"""
+        SELECT f.rowid, rank
+        FROM chunks_fts f
+        WHERE chunks_fts MATCH ? {kind_clause}
+        ORDER BY rank
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+
 
 def _fts_search(conn, query: str, k: int = 20, exclude_kind: str = None) -> list[dict]:
-    escaped = fts5_escape(query)
-    kind_clause = "AND c.kind != ?" if exclude_kind else ""
-    params = [escaped, exclude_kind, k] if exclude_kind else [escaped, k]
     try:
-        rows = conn.execute(
-            f"""
-            SELECT c.id, c.session_id, c.message_index, c.timestamp,
-                   c.project_path, c.chunk_text, c.tool_result_text,
-                   rank
-            FROM chunks_fts f
-            JOIN chunks c ON c.id = f.rowid
-            WHERE chunks_fts MATCH ? {kind_clause}
-            ORDER BY rank
-            LIMIT ?
-            """,
-            params,
-        ).fetchall()
+        hits = [
+            {"id": rowid, "fts_rank": rank, "coverage": 1.0}
+            for rowid, rank in _match_ids(conn, fts5_escape(query), k, exclude_kind)
+        ]
     except sqlite3.OperationalError:
-        return []
+        hits = []
+    return hits
 
-    return [
-        {
-            "id": r[0], "session_id": r[1], "message_index": r[2],
-            "timestamp": r[3], "project_path": r[4], "chunk_text": r[5],
-            "tool_result_text": r[6], "fts_rank": r[7],
-        }
-        for r in rows
-    ]
 
 def _rrf_merge(vec_results: list, fts_results: list, k: int = 60) -> list[dict]:
     scores = {}
@@ -131,7 +133,8 @@ def _rrf_merge(vec_results: list, fts_results: list, k: int = 60) -> list[dict]:
 
     for rank, item in enumerate(fts_results):
         doc_id = item["id"]
-        scores[doc_id] = scores.get(doc_id, 0) + 1.0 / (k + rank + 1)
+        weight = item.get("coverage", 1.0)
+        scores[doc_id] = scores.get(doc_id, 0) + weight / (k + rank + 1)
         if doc_id not in items:
             items[doc_id] = item
 
@@ -161,27 +164,33 @@ def _apply_time_decay(results: list[dict], alpha: float = TIME_DECAY_ALPHA) -> l
 
 
 def _annotate_metadata(conn, results: list[dict]) -> list[dict]:
-    """Hydrate each result with source, kind, git_branch and parent session."""
+    """Add everything filters and callers need, except the texts."""
     if not results:
         return results
-    ids = [r["id"] for r in results]
-    placeholders = ",".join("?" * len(ids))
     rows = conn.execute(
-        f"""SELECT c.id, c.source, c.kind, c.git_branch, s.parent_session_id
-            FROM chunks c
-            LEFT JOIN sessions s ON s.session_id = c.session_id
-            WHERE c.id IN ({placeholders})""",
-        ids,
+        """SELECT c.id, c.session_id, c.message_index, c.timestamp, c.project_path,
+                  c.source, c.kind, c.git_branch, s.parent_session_id
+           FROM json_each(?) j
+           JOIN chunks c ON c.id = j.value
+           LEFT JOIN sessions s ON s.session_id = c.session_id""",
+        (json.dumps([r["id"] for r in results]),),
     ).fetchall()
-    meta = {row[0]: (row[1], row[2], row[3], row[4]) for row in rows}
+    keys = ("session_id", "message_index", "timestamp", "project_path",
+            "source", "kind", "git_branch", "parent_session_id")
+    meta = {row[0]: dict(zip(keys, row[1:])) for row in rows}
+    return [{**r, **meta[r["id"]]} for r in results if r["id"] in meta]
+
+
+def _add_texts(conn, results: list[dict]) -> list[dict]:
+    """Read the texts of the results that are returned, and only those.
+
+    Tool output can run to many kilobytes per chunk. Carrying it for every
+    candidate would make memory grow with the candidate count.
+    """
     for r in results:
-        src, kind, branch, parent = meta.get(
-            r["id"], ("claude-code", "main", None, None)
-        )
-        r["source"] = src
-        r["kind"] = kind
-        r["git_branch"] = branch
-        r["parent_session_id"] = parent
+        r["chunk_text"], r["tool_result_text"] = conn.execute(
+            "SELECT chunk_text, tool_result_text FROM chunks WHERE id = ?", (r["id"],)
+        ).fetchone() or ("", "")
     return results
 
 
@@ -203,10 +212,7 @@ def hybrid_search(
     outnumber main ones several times over, and a post-filter would let them
     consume every candidate slot before the merge.
     """
-    has_filters = (
-        project or date_from or date_to or source or git_branch or git_branch_prefix
-    )
-    k = 100 if has_filters else 20
+    k = candidate_count(limit)
     exclude_kind = None if include_subagents else "subagent"
     vec_results = _vector_search(conn, model, query, k=k, exclude_kind=exclude_kind)
     fts_results = _fts_search(conn, query, k=k, exclude_kind=exclude_kind)
@@ -225,8 +231,8 @@ def hybrid_search(
     if git_branch_prefix:
         merged = [r for r in merged if (r.get("git_branch") or "").startswith(git_branch_prefix)]
     if date_from:
-        merged = [r for r in merged if r.get("timestamp", "") >= date_from]
+        merged = [r for r in merged if (r.get("timestamp") or "") >= date_from]
     if date_to:
-        merged = [r for r in merged if r.get("timestamp", "") <= date_to]
+        merged = [r for r in merged if (r.get("timestamp") or "") <= date_to]
 
-    return merged[:limit]
+    return _add_texts(conn, merged[:limit])
