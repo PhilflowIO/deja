@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import sqlite3
 from datetime import datetime, timezone
 
@@ -92,6 +93,65 @@ def _vector_search(
     return [{"id": r[0], "distance": r[1]} for r in rows]
 
 
+# Full-text lane. Chunks holding every word of the query come first, exactly
+# as they always did. A whole question almost never has such a chunk, so the
+# remaining places go to chunks holding its rare words, each weighted by the
+# share of the query it covers.
+#
+# A word found in more than COMMON_SHARE of the chunks says nothing about what
+# is being asked and is left out, whatever the language; counting stops at
+# that many rows, so the check costs the same for "the" as for a rare word.
+COMMON_SHARE = 0.02
+COMMON_MIN = 1000
+# Rows the partial match may rank per query, rarest words first.
+MATCH_BUDGET = 100_000
+MAX_TERMS = 8
+# Partial matches are picked by bm25, then ordered by coverage.
+PARTIAL_OVERSAMPLE = 3
+# The tokenizer keeps these inside words, so "server." is not "server".
+_EDGE_CHARS = "-._/:"
+_PREFIX_MIN_LENGTH = 4
+
+
+def _query_words(query: str) -> list[str]:
+    words = re.findall(r"[\w\-./:]+", query)
+    words = [w.strip(_EDGE_CHARS) for w in words]
+    return list(dict.fromkeys(w.lower() for w in words if any(c.isalnum() for c in w)))
+
+
+def _word_match(word: str) -> str:
+    """FTS5 expression for a word, its inflections and trailing punctuation."""
+    if len(word) >= _PREFIX_MIN_LENGTH:
+        return f'"{word}"*'
+    return f'("{word}" OR "{word}." OR "{word}:")'
+
+
+def _informative_words(conn, query: str) -> dict[str, float]:
+    """Words worth matching on, with their weight (rarer is heavier).
+
+    A word no chunk contains stays in with the highest weight and count 0: it
+    cannot match, but it tells how much of the question is left unanswered.
+    """
+    total = conn.execute("SELECT MAX(rowid) FROM chunks").fetchone()[0] or 0
+    ceiling = max(COMMON_MIN, int(total * COMMON_SHARE))
+    counts = {}
+    for word in _query_words(query):
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM chunks_fts"
+            " WHERE chunks_fts MATCH ? LIMIT ?)",
+            (_word_match(word), ceiling + 1),
+        ).fetchone()[0]
+        if rows <= ceiling:
+            counts[word] = rows
+    weights, spent = {}, 0
+    for word, rows in sorted(counts.items(), key=lambda item: item[1]):
+        spent += rows
+        if len(weights) == MAX_TERMS or (weights and spent > MATCH_BUDGET):
+            break
+        weights[word] = math.log(1 + (total + 1) / (rows + 1))
+    return weights
+
+
 def _match_ids(conn, expression: str, k: int, exclude_kind: str = None) -> list[tuple]:
     # Answered from the index alone. In the row itself `kind` sits behind both
     # texts, so reading it there means loading them for every matching row.
@@ -111,6 +171,30 @@ def _match_ids(conn, expression: str, k: int, exclude_kind: str = None) -> list[
     ).fetchall()
 
 
+def _partial_matches(conn, query: str, k: int, exclude_kind: str = None) -> list[dict]:
+    weights = _informative_words(conn, query)
+    if not weights:
+        return []
+    expression = " OR ".join(_word_match(w) for w in weights)
+    ranks = dict(_match_ids(conn, expression, k * PARTIAL_OVERSAMPLE, exclude_kind))
+    covered = dict.fromkeys(ranks, 0.0)
+    ids = json.dumps(list(ranks))
+    for word, weight in weights.items():
+        for (rowid,) in conn.execute(
+            # The plus keeps SQLite from starting one full-text query per id.
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?"
+            " AND +rowid IN (SELECT value FROM json_each(?))",
+            (_word_match(word), ids),
+        ):
+            covered[rowid] += weight
+    total = sum(weights.values())
+    order = sorted(ranks, key=lambda rowid: (-covered[rowid], ranks[rowid]))
+    return [
+        {"id": i, "fts_rank": ranks[i], "coverage": covered[i] / total}
+        for i in order[:k]
+    ]
+
+
 def _fts_search(conn, query: str, k: int = 20, exclude_kind: str = None) -> list[dict]:
     try:
         hits = [
@@ -119,7 +203,14 @@ def _fts_search(conn, query: str, k: int = 20, exclude_kind: str = None) -> list
         ]
     except sqlite3.OperationalError:
         hits = []
-    return hits
+    if len(hits) >= k:
+        return hits
+    seen = {h["id"] for h in hits}
+    try:
+        partial = _partial_matches(conn, query, k, exclude_kind)
+    except sqlite3.OperationalError:
+        partial = []
+    return (hits + [h for h in partial if h["id"] not in seen])[:k]
 
 
 def _rrf_merge(vec_results: list, fts_results: list, k: int = 60) -> list[dict]:

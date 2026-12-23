@@ -18,6 +18,20 @@
 
 ### Fixes
 
+- **`limit` is honoured.** Each search lane stopped at 20 candidates, so
+  `limit=100` returned 20-22 results. Lanes now draw as many as were asked
+  for, between 100 and 400. Texts are read only for the returned results, so
+  memory stays flat; on 200k chunks a default search takes 165 ms instead of
+  147 ms.
+- **The full-text lane understands questions.** It required every word of the
+  query in one chunk, which a whole question never finds. Chunks with every
+  word still come first; after them come chunks with the rare words, weighted
+  by the share of the query they cover. Words in more than 2 % of the chunks
+  are ignored.
+- **Queries carry the `query: ` prefix** multilingual-e5 is trained with. The
+  chunks still lack `passage: `; the model card asks for both. Adding it means
+  a full re-embed and is not part of this release.
+
 - **Search answers in seconds on a large index (#11).** Every vector search
   brute-forced the float vectors, 3.8 GB on a 2.5M-chunk index, about a
   minute per pass once the page cache could not hold them. Excluding
