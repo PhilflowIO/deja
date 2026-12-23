@@ -198,3 +198,14 @@ def test_odd_queries_do_not_fail(chatter, query):
 def test_a_word_is_not_taken_for_a_longer_one(chatter):
     add(chatter, "portfolio review")
     assert lane(chatter, "port") == []
+
+
+def test_words_no_chunk_contains_are_not_searched_for(chatter, monkeypatch):
+    """A pasted log is full of them, and each costs time in the ranking. They still count as unanswered."""
+    add(chatter, "granite in the cellar")
+    ranked, match_ids = [], search._match_ids
+    monkeypatch.setattr(search, "_match_ids", lambda conn, expression, *a: ranked.append(expression) or match_ids(conn, expression, *a))
+    unknown = [f"id{n:04x}ff" for n in range(50)]
+    hit, = search._partial_matches(chatter, " ".join(["granite", *unknown]), 20)
+    assert "granite" in ranked[0] and not any(word in ranked[0] for word in unknown)
+    assert hit["coverage"] < 0.1

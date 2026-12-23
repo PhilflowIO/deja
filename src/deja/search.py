@@ -137,11 +137,13 @@ def _word_match(word: str) -> str:
     return "(" + " OR ".join(f'"{f}{mark}"' for f in dict.fromkeys(forms) for mark in ("", ".", ":")) + ")"
 
 
-def _informative_words(conn, query: str) -> dict[str, float]:
-    """Words worth matching on, with their weight (rarer is heavier).
+def _informative_words(conn, query: str) -> tuple[dict[str, float], float]:
+    """Words worth matching on, with their weight (rarer is heavier), and the
+    weight of the whole query.
 
-    A word no chunk contains stays in with the highest weight and count 0: it
-    cannot match, but it tells how much of the question is left unanswered.
+    A word no chunk contains is not searched for: it cannot match, and a pasted
+    log holds hundreds, each making the ranking slower. It counts in the weight
+    of the query, which tells how much of the question is left unanswered.
     """
     total = conn.execute("SELECT MAX(rowid) FROM chunks").fetchone()[0] or 0
     ceiling = max(COMMON_MIN, int(total * COMMON_SHARE))
@@ -158,9 +160,10 @@ def _informative_words(conn, query: str) -> dict[str, float]:
     while len(present) > 1 and sum(counts[w] for w in present) > MATCH_BUDGET:
         present.pop()
     if not present:
-        return {}
-    absent = [w for w in counts if not counts[w]]
-    return {w: math.log(1 + (total + 1) / (counts[w] + 1)) for w in present + absent}
+        return {}, 0.0
+    weights = {w: math.log(1 + (total + 1) / (counts[w] + 1)) for w in present}
+    absent = sum(1 for w in counts if not counts[w])
+    return weights, sum(weights.values()) + absent * math.log(2 + total)
 
 
 def _match_ids(conn, expression: str, k: int, exclude_kind: str = None) -> list[tuple]:
@@ -183,7 +186,7 @@ def _match_ids(conn, expression: str, k: int, exclude_kind: str = None) -> list[
 
 
 def _partial_matches(conn, query: str, k: int, exclude_kind: str = None) -> list[dict]:
-    weights = _informative_words(conn, query)
+    weights, total = _informative_words(conn, query)
     if not weights:
         return []
     expression = " OR ".join(_word_match(w) for w in weights)
@@ -198,7 +201,6 @@ def _partial_matches(conn, query: str, k: int, exclude_kind: str = None) -> list
             (_word_match(word), ids),
         ):
             covered[rowid] += weight
-    total = sum(weights.values())
     order = sorted(ranks, key=lambda rowid: (-covered[rowid], ranks[rowid]))
     return [
         {"id": i, "fts_rank": ranks[i], "coverage": covered[i] / total}
