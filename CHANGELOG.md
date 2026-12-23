@@ -21,8 +21,8 @@
 - **`limit` is honoured.** Each search lane stopped at 20 candidates, so
   `limit=100` returned 20-22 results. Lanes now draw as many as were asked
   for, between 100 and 400. Texts are read only for the returned results, so
-  memory stays flat; on 200k chunks a default search takes 170 ms instead of
-  150 ms.
+  memory stays flat; on 200k chunks 100 candidates take as long as 20 did,
+  about 150 ms.
 - **Queries carry the `query: ` prefix** multilingual-e5 is trained with. The
   chunks still lack `passage: `; the model card asks for both. Adding it means
   a full re-embed and is not part of this release.
