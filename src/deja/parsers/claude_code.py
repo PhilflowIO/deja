@@ -29,7 +29,12 @@ def discover() -> Iterator[tuple[str, str, str]]:
         print(f"[deja] {CLAUDE_PROJECTS_DIR} not found", file=sys.stderr)
 
     for root in session_roots(CLAUDE_PROJECTS_DIR, ".claude", "projects"):
-        for project_dir in os.listdir(root):
+        try:
+            project_dirs = os.listdir(root)
+        except OSError as exc:
+            print(f"[deja] cannot list {root}: {exc}", file=sys.stderr)
+            continue
+        for project_dir in project_dirs:
             full_project = os.path.join(root, project_dir)
             if not os.path.isdir(full_project):
                 continue

@@ -42,7 +42,7 @@ def _read_session_cwd(path: str) -> str:
         if entry.get("type") != "session_meta":
             return "unknown"
         return entry.get("payload", {}).get("cwd", "unknown") or "unknown"
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return "unknown"
 
 

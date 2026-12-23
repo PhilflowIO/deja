@@ -20,7 +20,9 @@
   directories to search, for example mirrors (`/data/mirror/servers/*`, several
   patterns separated by `:`). Every source is looked up in each of them. A
   session present in several places is indexed once, from its most complete copy, and
-  keeps its chunks when another copy disappears.
+  keeps its chunks when another copy disappears. Set the variable for every
+  `deja index` run on that index, hooks included: a run without it reads such a
+  session from the copy it can see.
 
 ### Fixes
 

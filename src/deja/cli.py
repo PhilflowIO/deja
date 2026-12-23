@@ -80,6 +80,17 @@ def _collect_files(sources: list[str]) -> list[tuple[str, str, str, str]]:
     return results
 
 
+def _is_gone(path: str) -> bool:
+    """Deleted, as opposed to out of reach for now."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def cmd_index(args):
     lock_fd = _acquire_lock()
     try:
@@ -143,7 +154,7 @@ def cmd_index(args):
         known_paths.update(
             path
             for (path,) in conn.execute("SELECT path FROM indexed_files").fetchall()
-            if path not in known_paths and os.path.exists(path)
+            if path not in known_paths and not _is_gone(path)
         )
         skipped = 0
         for i, (path, project, src, kind) in enumerate(files):

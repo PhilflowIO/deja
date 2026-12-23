@@ -269,3 +269,56 @@ def test_unreadable_extract_does_not_end_the_run(homes, capsys):
     _index()
     assert _answers("fine") == ["alpha"]
     assert "1 unreadable file(s) skipped" in capsys.readouterr().err
+
+
+def test_run_without_the_extra_homes_does_not_cut_a_session_for_good(homes, monkeypatch):
+    main = _claude(homes / "main", "both", "alpha")
+    _claude(homes / "servers/one", "both", "alpha", "beta")
+    _index()
+    with monkeypatch.context() as m:
+        m.delenv("DEJA_EXTRA_HOMES")
+        _index()
+        assert _answers("both") == ["alpha"]
+    main.unlink()
+    _index()
+    assert _answers("both") == ["alpha", "beta"]
+
+
+def test_longer_copy_out_of_reach_keeps_its_chunks(homes, monkeypatch):
+    server = _claude(homes / "servers/one", "both", "alpha", "beta")
+    _claude(homes / "main", "both", "alpha")
+    _index()
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: str(p) != str(server) and access(p, mode))
+    _index()
+    assert _answers("both") == ["alpha", "beta"]
+
+
+def test_unlistable_home_neither_ends_the_run_nor_loses_sessions(homes, monkeypatch):
+    server = _claude(homes / "servers/one", "far", "alpha")
+    _index()
+    _claude(homes / "main", "near", "beta")
+    blocked = str(server.parent.parent)
+    listdir, lstat = os.listdir, os.lstat
+
+    def refuse(real):
+        def call(path, *args, **kwargs):
+            if str(path).startswith(blocked):
+                raise PermissionError(13, "denied", str(path))
+            return real(path, *args, **kwargs)
+        return call
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "listdir", refuse(listdir))
+        m.setattr(os, "lstat", refuse(lstat))
+        _index("claude-code")
+    assert _answers("near") == ["beta"] and _answers("far") == ["alpha"]
+
+
+def test_codex_file_with_broken_encoding_does_not_end_the_run(homes):
+    path = homes / "servers/one/.codex/sessions/2026/01/01/broken.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe not text\n")
+    _claude(homes / "main", "near", "beta")
+    _index()
+    assert _answers("near") == ["beta"]

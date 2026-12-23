@@ -198,6 +198,23 @@ def _iter_batches(iterator, size):
             break
         yield batch
 
+def _forget_other_copies(conn, path: str, source: str):
+    """Drop the resume state of every other file of this session.
+
+    It describes chunks that a full read of `path` replaces. Kept, it would
+    mark that file as done although nothing of it is left in the index.
+    """
+    name = os.path.basename(path)
+    rows = conn.execute(
+        "SELECT path FROM indexed_files WHERE source = ? AND path != ?"
+        " AND substr(path, ?) = ?",
+        (source, path, -len(name), name),
+    ).fetchall()
+    for (other,) in rows:
+        if os.path.basename(other) == name:
+            conn.execute("DELETE FROM indexed_files WHERE path = ?", (other,))
+
+
 def index_file(
     conn,
     model: TextEmbedding,
@@ -219,6 +236,7 @@ def index_file(
 
     if needs == "full":
         _delete_file_chunks(conn, session_id)
+        _forget_other_copies(conn, path, source)
     elif needs == "incremental":
         offset, start_message_index = _get_resume_state(conn, session_id, path)
         _delete_chunks_from(conn, session_id, start_message_index)
@@ -412,9 +430,9 @@ def select_copies(conn, files: list[tuple[str, str, str, str]]) -> list[tuple[st
         # Stable sort: discovery order decides between otherwise equal copies.
         ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
         size, _, winner, winner_row = ranked[0]
+        if any(r[0] < 0 and r[3] is not None for r in ranked):
+            continue  # indexed and unreadable right now: leave the session as it is
         selected.append(winner)
-        if size < 0:
-            continue  # none readable; keep the rows and chunks there are
         losers = [r for r in ranked[1:] if r[3] is not None]
         for _, _, file, _ in losers:
             conn.execute("DELETE FROM indexed_files WHERE path = ?", (file[0],))
