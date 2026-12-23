@@ -111,101 +111,19 @@ def lane(conn, query, k=20, **kw):
     return [conn.execute("SELECT chunk_text FROM chunks WHERE id = ?", (i,)).fetchone()[0] for i in ids]
 
 
-@pytest.fixture
-def chatter(conn, monkeypatch):
-    """A corpus in which "the", "we" and "server" are everywhere."""
-    monkeypatch.setattr(search, "COMMON_MIN", 20, raising=False)
-    for n in range(200):
-        add(conn, f"the server log says we did step {n}")
-    return conn
+def test_every_word_of_the_query_must_be_in_the_chunk(conn):
+    add(conn, "nginx proxy timeout")
+    add(conn, "nginx alone")
+    assert lane(conn, "nginx proxy") == ["nginx proxy timeout"]
 
 
-def test_a_whole_question_finds_the_chunk_with_its_rare_words(chatter):
-    add(chatter, "moved the invoices to the granite cellar")
-    assert lane(chatter, "Where did we put the invoices, was it the granite place?")[0] == \
-        "moved the invoices to the granite cellar"
-
-
-def test_common_words_alone_match_nothing(chatter):
-    assert lane(chatter, "did we ever ask the server why") == []
-
-
-def test_two_rare_words_together_beat_one_repeated(chatter):
-    add(chatter, "granite granite granite")
-    add(chatter, "a long note about many unrelated things that mentions invoices and later, "
-                 "after a good deal of other text, also granite")
-    assert lane(chatter, "which granite did the invoices list for the server")[0].startswith("a long note")
-
-
-def test_the_rarer_word_counts_more(chatter):
-    for n in range(12):
-        add(chatter, f"ticket {n} closed")
-    add(chatter, "zeppelin hangar")
-    assert lane(chatter, "did the ticket mention the zeppelin yesterday")[0] == "zeppelin hangar"
-
-
-@pytest.mark.parametrize("query,text", [
-    ("why did the Rechnung matter to us", "alle Rechnungen liegen im Keller"),
-    ("why did the invoices. matter to us", "we lost the invoices."),
-    ("what about tor? and the rest", "we chose tor."),
-    ("where are the Rechnungen kept", "die Rechnung liegt im Keller"),
-])
-def test_inflection_and_punctuation_do_not_hide_a_word(chatter, query, text):
-    add(chatter, text)
-    assert text in lane(chatter, query)
-
-
-@pytest.mark.parametrize("query", ["nginx", "nginx proxy", "nginx proxy_pass timeout"])
-def test_short_queries_keep_their_full_matches_first(chatter, query):
-    full = [f"nginx proxy_pass proxy timeout, case {n}" for n in range(5)]
-    for text in full:
-        add(chatter, text)
-    for n in range(5):
-        add(chatter, f"nginx nginx nginx {n}")
-    old = [h[0] for h in search._match_ids(chatter, search.fts5_escape(query), 20)]
-    assert [h["id"] for h in search._fts_search(chatter, query)][:len(old)] == old
-    assert old
-
-
-def test_a_partial_match_weighs_less_than_a_full_one(chatter):
-    add(chatter, "nginx proxy")
-    add(chatter, "nginx alone")
-    full, partial = search._fts_search(chatter, "nginx proxy")
-    assert full["coverage"] == 1.0 and 0 < partial["coverage"] < 1
-
-
-def test_a_partial_match_only_the_text_lane_knows_reaches_the_caller(chatter):
-    """The vector lane fills every place; the hit must still get one, but not the first ten."""
-    for n in range(150):
-        add(chatter, f"filler {n}", 0.9 - n / 1000)
-    add(chatter, "granite is in the cellar")
-    question = "where was all that granite put after winter storage rearranging"
-    found = texts(hybrid_search(chatter, StubModel(), question, limit=100))
-    assert "granite is in the cellar" in found[10:]
-
-
-def test_partial_matches_leave_out_subagents(chatter):
-    add(chatter, "granite in the main thread")
-    add(chatter, "granite in a sub-agent", kind="subagent")
-    assert lane(chatter, "where was all that granite put", exclude_kind="subagent") == ["granite in the main thread"]
+def test_the_text_lane_leaves_out_subagents(conn):
+    add(conn, "granite in the main thread")
+    add(conn, "granite in a sub-agent", kind="subagent")
+    assert lane(conn, "granite", exclude_kind="subagent") == ["granite in the main thread"]
 
 
 @pytest.mark.parametrize("query", ["", "???", '"', "NEAR(", "AND OR NOT", "a* ^b col:x", "- . :"])
-def test_odd_queries_do_not_fail(chatter, query):
-    hybrid_search(chatter, StubModel(), query, limit=5)
-
-
-def test_a_word_is_not_taken_for_a_longer_one(chatter):
-    add(chatter, "portfolio review")
-    assert lane(chatter, "port") == []
-
-
-def test_words_no_chunk_contains_are_not_searched_for(chatter, monkeypatch):
-    """A pasted log is full of them, and each costs time in the ranking. They still count as unanswered."""
-    add(chatter, "granite in the cellar")
-    ranked, match_ids = [], search._match_ids
-    monkeypatch.setattr(search, "_match_ids", lambda conn, expression, *a: ranked.append(expression) or match_ids(conn, expression, *a))
-    unknown = [f"id{n:04x}ff" for n in range(50)]
-    hit, = search._partial_matches(chatter, " ".join(["granite", *unknown]), 20)
-    assert "granite" in ranked[0] and not any(word in ranked[0] for word in unknown)
-    assert hit["coverage"] < 0.1
+def test_odd_queries_do_not_fail(conn, query):
+    add(conn, "some text")
+    hybrid_search(conn, StubModel(), query, limit=5)
