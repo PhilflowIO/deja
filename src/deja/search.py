@@ -1,6 +1,7 @@
 import json
 import math
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from deja.db import coarse_code_sql, serialize_f32
@@ -55,7 +56,7 @@ RESCORE_MIN = 100
 _COARSE_SQL = """
     SELECT rowid
     FROM chunks_coarse
-    WHERE embedding MATCH {code} AND k = ? {kind_clause}
+    WHERE embedding MATCH {code} AND k = ? {kind_clause} {id_clause}
 """
 
 # Driven from json_each so vec0 sees `rowid = ?` once per candidate, a point
@@ -71,8 +72,77 @@ _RESCORE_SQL = """
 """
 
 
+# Below this many chunks of other sources, a source filter names those to skip
+# instead of listing nearly the whole index.
+FEW_OTHERS = 100_000
+
+# Every condition names its index. Left to choose, SQLite read the rows, with
+# all their texts, as soon as a plan wanted sorted ids: over a minute on 3.7M
+# chunks, and only in some versions of SQLite.
+_BY_PROJECT_TIME = "SELECT id FROM chunks INDEXED BY idx_chunks_project_time WHERE "
+_BY_SOURCE = "SELECT id FROM chunks INDEXED BY idx_chunks_source WHERE "
+_BY_BRANCH = "SELECT id FROM chunks INDEXED BY idx_chunks_branch WHERE "
+
+
+def _filter_sql(
+    conn, project: str = None, source: str = None,
+    git_branch: str = None, git_branch_prefix: str = None,
+    date_from: str = None, date_to: str = None,
+) -> tuple[str, list]:
+    """A query for the chunk ids the filters allow, or "" if they allow all."""
+    parts, params = [], []
+
+    def add(select, group):
+        clauses = [clause for clause, value in group if value]
+        if clauses:
+            sql = select + " AND ".join(clauses)
+            parts.append(f" AND id IN ({sql})" if parts else sql)
+            params.extend(value for clause, value in group if value for _ in range(clause.count("?")))
+
+    add(_BY_PROJECT_TIME, [("project_path = ?", project), ("timestamp >= ?", date_from),
+                           ("COALESCE(timestamp, '') <= ?", date_to)])
+    add(_BY_BRANCH, [("git_branch = ?", git_branch),
+                     ("substr(git_branch, 1, length(?)) = ?", git_branch_prefix)])
+    if source:
+        others = _BY_SOURCE + "(source < ? OR source > ?)"
+        count = conn.execute(f"SELECT COUNT(*) FROM ({others} LIMIT ?)", (source, source, FEW_OTHERS + 1)).fetchone()[0]
+        if count > FEW_OTHERS or (count and not parts):
+            add(_BY_SOURCE, [("source = ?", source)])
+        elif count:
+            parts.append(f" AND id NOT IN ({others})")
+            params += [source, source]
+    return "".join(parts), params
+
+
+@contextmanager
+def _allowed_ids(conn, **filters):
+    """The ids the filters allow, as a subquery for both lanes; "" for all.
+
+    Both lanes search inside them. Filtering their results instead left almost
+    nothing: of the 100 best chunks of all time, 0-2 fall on a given day. The
+    list can hold millions of ids, so it is built once, in memory: a temporary
+    table works on a read-only index and belongs to this connection alone.
+    """
+    sql, params = _filter_sql(conn, **filters)
+    if not sql:
+        yield ""
+        return
+    idle = not conn.in_transaction
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("DROP TABLE IF EXISTS temp.allowed")
+    conn.execute("CREATE TEMP TABLE allowed (id INTEGER PRIMARY KEY)")
+    try:
+        conn.execute(f"INSERT INTO temp.allowed {sql}", params)
+        if idle:
+            conn.commit()
+        yield "SELECT id FROM temp.allowed"
+    finally:
+        conn.execute("DROP TABLE IF EXISTS temp.allowed")
+
+
 def _vector_search(
-    conn, model, query: str, k: int = 20, exclude_kind: str = None
+    conn, model, query: str, k: int = 20, exclude_kind: str = None,
+    ids: str = "",
 ) -> list[dict]:
     query_embedding = list(model.embed([QUERY_PREFIX + query]))[0]
     blob = serialize_f32(query_embedding.tolist())
@@ -81,8 +151,10 @@ def _vector_search(
     coarse_sql = _COARSE_SQL.format(
         code=coarse_code_sql("?"),
         kind_clause="AND kind != ?" if exclude_kind else "",
+        # Unlike in a point lookup, vec0 does push `rowid IN` into a KNN.
+        id_clause=f"AND rowid IN ({ids})" if ids else "",
     )
-    params = [blob, pool, exclude_kind] if exclude_kind else [blob, pool]
+    params = [blob, pool, *([exclude_kind] if exclude_kind else [])]
     candidates = [r[0] for r in conn.execute(coarse_sql, params).fetchall()]
     if not candidates:
         return []
@@ -92,20 +164,26 @@ def _vector_search(
     return [{"id": r[0], "distance": r[1]} for r in rows]
 
 
-def _fts_search(conn, query: str, k: int = 20, exclude_kind: str = None) -> list[dict]:
+def _fts_search(
+    conn, query: str, k: int = 20, exclude_kind: str = None,
+    ids: str = "",
+) -> list[dict]:
     # Answered from the index alone. In the row itself `kind` sits behind both
     # texts, so reading it there means loading them for every matching row.
     kind_clause = """AND NOT EXISTS (
             SELECT 1 FROM chunks c INDEXED BY idx_chunks_kind
             WHERE c.kind = ? AND c.id = f.rowid)""" if exclude_kind else ""
     escaped = fts5_escape(query)
-    params = [escaped, exclude_kind, k] if exclude_kind else [escaped, k]
+    # The plus keeps FTS5 from seeing the rowids: it would run the whole match
+    # again for each of them.
+    id_clause = f"AND +f.rowid IN ({ids})" if ids else ""
+    params = [escaped, *([exclude_kind] if exclude_kind else []), k]
     try:
         rows = conn.execute(
             f"""
             SELECT f.rowid, rank
             FROM chunks_fts f
-            WHERE chunks_fts MATCH ? {kind_clause}
+            WHERE chunks_fts MATCH ? {kind_clause} {id_clause}
             ORDER BY rank
             LIMIT ?
             """,
@@ -204,29 +282,21 @@ def hybrid_search(
     stay on the user-facing conversation. The exclusion is pushed into both
     retrieval lanes rather than applied afterwards — sub-agent threads can
     outnumber main ones several times over, and a post-filter would let them
-    consume every candidate slot before the merge.
+    consume every candidate slot before the merge. The other filters work the
+    same way, for the same reason.
     """
     k = candidate_count(limit)
     exclude_kind = None if include_subagents else "subagent"
-    vec_results = _vector_search(conn, model, query, k=k, exclude_kind=exclude_kind)
-    fts_results = _fts_search(conn, query, k=k, exclude_kind=exclude_kind)
+    with _allowed_ids(
+        conn, project=project, source=source, git_branch=git_branch,
+        git_branch_prefix=git_branch_prefix, date_from=date_from, date_to=date_to,
+    ) as ids:
+        vec_results = _vector_search(conn, model, query, k=k, exclude_kind=exclude_kind, ids=ids)
+        fts_results = _fts_search(conn, query, k=k, exclude_kind=exclude_kind, ids=ids)
     merged = _rrf_merge(vec_results, fts_results)
     merged = _annotate_metadata(conn, merged)
 
     if time_decay:
         merged = _apply_time_decay(merged)
-
-    if project:
-        merged = [r for r in merged if r.get("project_path") == project]
-    if source:
-        merged = [r for r in merged if r.get("source") == source]
-    if git_branch:
-        merged = [r for r in merged if r.get("git_branch") == git_branch]
-    if git_branch_prefix:
-        merged = [r for r in merged if (r.get("git_branch") or "").startswith(git_branch_prefix)]
-    if date_from:
-        merged = [r for r in merged if (r.get("timestamp") or "") >= date_from]
-    if date_to:
-        merged = [r for r in merged if (r.get("timestamp") or "") <= date_to]
 
     return _add_texts(conn, merged[:limit])
