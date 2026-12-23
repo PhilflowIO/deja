@@ -414,7 +414,7 @@ def select_copies(
     it is read from the start instead of resumed on top of foreign chunks.
 
     A copy that is indexed but cannot be read right now keeps its place until a
-    readable one holds more than the index does. Returns the selected files and
+    readable one is larger than what was indexed. Returns the selected files and
     the paths of such unreadable copies.
     """
     groups: dict[tuple[str, str], list] = {}
@@ -431,8 +431,7 @@ def select_copies(
         for file in copies:
             size = _completeness(get_parser(file[2]), file[0])
             row = conn.execute(
-                "SELECT last_size, last_offset FROM indexed_files WHERE path = ?",
-                (file[0],),
+                "SELECT last_size FROM indexed_files WHERE path = ?", (file[0],)
             ).fetchone()
             ranked.append((size, row is not None, file, row))
         # Stable sort: discovery order decides between otherwise equal copies.
@@ -440,10 +439,10 @@ def select_copies(
         size, _, winner, winner_row = ranked[0]
         lost = [r for r in ranked if r[0] < 0 and r[3] is not None]
         unreadable.extend(r[2][0] for r in lost)
-        # In the unit of `completeness`: bytes, or whatever the source counts,
-        # which is then also the unit of its offsets.
-        unit = 1 if hasattr(get_parser(winner[2]), "completeness") else 0
-        if any(size <= r[3][unit] for r in lost):
+        # How much the index holds is known in bytes only. A source that counts
+        # otherwise keeps the indexed copy until it is readable or gone.
+        in_bytes = not hasattr(get_parser(winner[2]), "completeness")
+        if any(not in_bytes or size <= r[3][0] for r in lost):
             continue
         selected.append(winner)
         losers = [r for r in ranked[1:] if r[3] is not None]

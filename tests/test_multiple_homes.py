@@ -59,7 +59,7 @@ def _rows(sql, *args):
 
 def _answers(session):
     return [
-        text.split("\n\n", 1)[1]
+        text.split("\n\n", 1)[-1]
         for (text,) in _rows(
             "SELECT chunk_text FROM chunks WHERE session_id = ? ORDER BY message_index",
             session,
@@ -336,3 +336,23 @@ def test_codex_file_with_broken_encoding_does_not_end_the_run(homes):
     _claude(homes / "main", "near", "beta")
     _index()
     assert _answers("near") == ["beta"]
+
+
+def test_unreadable_agy_copy_is_not_replaced_by_a_shorter_one(homes, monkeypatch):
+    from tests.test_parser_agy import make_conversation, planner_step, user_step
+
+    rel = ".gemini/antigravity-cli/conversations"
+    for home, count in (("servers/one", 30), ("main", 5)):
+        (homes / home / rel).mkdir(parents=True)
+        make_conversation(
+            homes / home / rel, "c1",
+            [user_step("q")] + [planner_step(f"answer {i} " + "x" * 200) for i in range(count)],
+        )
+    _index()
+    before = _answers("c1")
+    assert "answer 29" in "".join(before)
+    server = str(homes / "servers/one" / rel / "c1.db")
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: str(p) != server and access(p, mode))
+    _index()
+    assert _answers("c1") == before
