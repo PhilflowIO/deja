@@ -15,6 +15,13 @@ def fts5_escape(query: str) -> str:
     escaped = ['"' + t.replace('"', '""') + '"' for t in tokens]
     return " AND ".join(escaped)
 
+# multilingual-e5 is trained with "query: " / "passage: " in front of its
+# input and loses accuracy without. The chunks in existing indexes were
+# embedded without "passage: "; adding it means re-embedding all of them, so
+# only the query side is prefixed here.
+QUERY_PREFIX = "query: "
+
+
 # Coarse-to-fine vector search (#11). A KNN over the float vectors reads
 # every one of them — 3.8 GB on a 2.5M-chunk index, about a minute when the
 # page cache cannot hold it. The coarse pass reads int8 codes instead (a
@@ -59,7 +66,7 @@ _RESCORE_SQL = """
 def _vector_search(
     conn, model, query: str, k: int = 20, exclude_kind: str = None
 ) -> list[dict]:
-    query_embedding = list(model.embed([query]))[0]
+    query_embedding = list(model.embed([QUERY_PREFIX + query]))[0]
     blob = serialize_f32(query_embedding.tolist())
     pool = min(max(k * RESCORE_FACTOR, RESCORE_MIN), RESCORE_MAX)
 
